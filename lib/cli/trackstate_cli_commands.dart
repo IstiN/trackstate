@@ -286,74 +286,8 @@ extension _TrackStateCliCommands on TrackStateCli {
       resource: resource,
       arguments: arguments.skip(1).toList(),
     );
-    final parser = ArgParser(allowTrailingOptions: false)
-      ..addFlag('help', abbr: 'h', negatable: false)
-      ..addOption('target', help: 'Target type: local or hosted.')
-      ..addOption(
-        'provider',
-        help: 'Provider name. Supported values: local-git, github.',
-      )
-      ..addOption('repository', help: 'Hosted repository in owner/name form.')
-      ..addOption(
-        'path',
-        help:
-            'Local repository path. Defaults to the current working directory.',
-      )
-      ..addOption('branch', help: 'Branch to use for the read session.')
-      ..addOption('token', help: 'Hosted access token.')
-      ..addOption(
-        'output',
-        defaultsTo: 'json',
-        allowed: TrackStateCliOutput.values.map((value) => value.name).toList(),
-        help: 'Output format. Defaults to json.',
-      );
-
-    if (resource == 'ticket') {
-      parser.addOption('key', help: 'Issue key to resolve.');
-    }
-    if (resource == 'ticket' ||
-        resource == 'fields' ||
-        resource == 'statuses' ||
-        resource == 'issue-types' ||
-        resource == 'components' ||
-        resource == 'versions') {
-      parser.addOption(
-        'locale',
-        help:
-            'Optional locale code for displayName metadata fields. Canonical id/name values remain unchanged.',
-      );
-    }
-    if (resource == 'statuses' ||
-        resource == 'issue-types' ||
-        resource == 'components' ||
-        resource == 'versions') {
-      parser.addOption(
-        'project',
-        help: 'Optional project key. Must match the repository project.',
-      );
-    }
-    if (resource == 'user') {
-      parser.addOption(
-        'login',
-        help: 'Provider-native user identifier. For GitHub, use the login.',
-      );
-    }
-    if (resource == 'account-by-email') {
-      parser.addOption('email', help: 'Email address to resolve.');
-    }
-
-    late final ArgResults results;
-    try {
-      results = parser.parse(normalizedArguments);
-    } on FormatException catch (error) {
-      throw _TrackStateCliException(
-        code: 'INVALID_TARGET',
-        category: TrackStateCliErrorCategory.validation,
-        message: error.message,
-        exitCode: 2,
-        details: <String, Object?>{'arguments': arguments},
-      );
-    }
+    final parser = _buildReadParser(resource);
+    final results = _parseReadArguments(parser, normalizedArguments, arguments);
 
     if (results['help'] == true) {
       return TrackStateCliExecution.success(
@@ -370,20 +304,10 @@ extension _TrackStateCliCommands on TrackStateCli {
       defaultTargetType: TrackStateCliTargetType.local,
     );
     if (resource == 'account-by-email') {
-      return _error(
-        _TrackStateCliException(
-          code: 'UNSUPPORTED_ACCOUNT_BY_EMAIL',
-          category: TrackStateCliErrorCategory.unsupported,
-          message: 'Reading accounts by email is currently unsupported.',
-          exitCode: 5,
-          details: <String, Object?>{
-            'resource': resource,
-            if (results.rest.isNotEmpty) 'arguments': results.rest,
-          },
-        ),
-        targetType: target.type,
-        targetValue: target.value,
-        provider: target.provider,
+      return _accountByEmailUnsupported(
+        target,
+        resource: resource,
+        results: results,
         output: output,
       );
     }
@@ -412,6 +336,116 @@ extension _TrackStateCliCommands on TrackStateCli {
         output: output,
       );
     }
+  }
+
+  ArgParser _buildReadParser(String resource) {
+    final parser = ArgParser(allowTrailingOptions: false)
+      ..addFlag('help', abbr: 'h', negatable: false)
+      ..addOption('target', help: 'Target type: local or hosted.')
+      ..addOption(
+        'provider',
+        help: 'Provider name. Supported values: local-git, github.',
+      )
+      ..addOption('repository', help: 'Hosted repository in owner/name form.')
+      ..addOption(
+        'path',
+        help:
+            'Local repository path. Defaults to the current working directory.',
+      )
+      ..addOption('branch', help: 'Branch to use for the read session.')
+      ..addOption('token', help: 'Hosted access token.')
+      ..addOption(
+        'output',
+        defaultsTo: 'json',
+        allowed: TrackStateCliOutput.values.map((value) => value.name).toList(),
+        help: 'Output format. Defaults to json.',
+      );
+    _addReadResourceOptions(parser, resource);
+    return parser;
+  }
+
+  void _addReadResourceOptions(ArgParser parser, String resource) {
+    const localeOptionResources = <String>{
+      'ticket',
+      'fields',
+      'statuses',
+      'issue-types',
+      'components',
+      'versions',
+    };
+    const projectOptionResources = <String>{
+      'statuses',
+      'issue-types',
+      'components',
+      'versions',
+    };
+    if (resource == 'ticket') {
+      parser.addOption('key', help: 'Issue key to resolve.');
+    }
+    if (localeOptionResources.contains(resource)) {
+      parser.addOption(
+        'locale',
+        help:
+            'Optional locale code for displayName metadata fields. Canonical id/name values remain unchanged.',
+      );
+    }
+    if (projectOptionResources.contains(resource)) {
+      parser.addOption(
+        'project',
+        help: 'Optional project key. Must match the repository project.',
+      );
+    }
+    if (resource == 'user') {
+      parser.addOption(
+        'login',
+        help: 'Provider-native user identifier. For GitHub, use the login.',
+      );
+    }
+    if (resource == 'account-by-email') {
+      parser.addOption('email', help: 'Email address to resolve.');
+    }
+  }
+
+  ArgResults _parseReadArguments(
+    ArgParser parser,
+    List<String> normalizedArguments,
+    List<String> arguments,
+  ) {
+    try {
+      return parser.parse(normalizedArguments);
+    } on FormatException catch (error) {
+      throw _TrackStateCliException(
+        code: 'INVALID_TARGET',
+        category: TrackStateCliErrorCategory.validation,
+        message: error.message,
+        exitCode: 2,
+        details: <String, Object?>{'arguments': arguments},
+      );
+    }
+  }
+
+  TrackStateCliExecution _accountByEmailUnsupported(
+    _ResolvedTarget target, {
+    required String resource,
+    required ArgResults results,
+    required TrackStateCliOutput output,
+  }) {
+    return _error(
+      _TrackStateCliException(
+        code: 'UNSUPPORTED_ACCOUNT_BY_EMAIL',
+        category: TrackStateCliErrorCategory.unsupported,
+        message: 'Reading accounts by email is currently unsupported.',
+        exitCode: 5,
+        details: <String, Object?>{
+          'resource': resource,
+          if (results.rest.isNotEmpty) 'arguments': results.rest,
+        },
+      ),
+      targetType: target.type,
+      targetValue: target.value,
+      provider: target.provider,
+      output: output,
+    );
   }
 
   Future<TrackStateCliExecution> _runAttachment(List<String> arguments) async {
@@ -2673,199 +2707,26 @@ extension _TrackStateCliCommands on TrackStateCli {
     required String token,
     required TrackStateProviderAdapter? providerLookup,
   }) async {
-    RepositoryUser? currentUser;
-    if (target.type == TrackStateCliTargetType.hosted ||
-        resource == 'profile' ||
-        resource == 'user' ||
-        resource == 'account-by-email') {
-      currentUser = await repository.connect(
-        RepositoryConnection(
-          repository: target.value,
-          branch: branch,
-          token: token,
-        ),
-      );
+    final currentUser = await _connectReadUser(
+      repository: repository,
+      target: target,
+      resource: resource,
+      branch: branch,
+      token: token,
+    );
+
+    final metadataResponse = await _buildMetadataReadResponse(
+      repository: repository,
+      resource: resource,
+      results: results,
+    );
+    if (metadataResponse != null) {
+      return metadataResponse;
     }
 
     switch (resource) {
       case 'ticket':
-        final snapshot = await repository.loadSnapshot();
-        final key = _firstRequiredTrimmedOptionOrPositional(
-          results,
-          const ['key'],
-          results.rest,
-          0,
-        );
-        final locale = _optionalLocale(results);
-        TrackStateIssue? issue;
-        for (final item in snapshot.issues) {
-          if (item.key == key) {
-            issue = item;
-            break;
-          }
-        }
-        if (issue == null) {
-          throw _TrackStateCliException(
-            code: 'NOT_FOUND',
-            category: TrackStateCliErrorCategory.repository,
-            message: 'Issue "$key" was not found.',
-            exitCode: 4,
-            details: <String, Object?>{'key': key},
-          );
-        }
-        return _ReadResponse(
-          text: _ticketText(
-            issue: issue,
-            project: snapshot.project,
-            locale: locale,
-          ),
-          jsonPayload: _jiraTicketPayload(
-            issue: issue,
-            project: snapshot.project,
-            locale: locale,
-          ),
-        );
-      case 'fields':
-        final snapshot = await repository.loadSnapshot();
-        final locale = _optionalLocale(results);
-        return _ReadResponse(
-          text: _listText(
-            title: 'Fields',
-            values: snapshot.project.fieldDefinitions.map(
-              (field) => _metadataTextLabel(
-                canonicalName: field.name,
-                locale: locale,
-                localizedName: (requestedLocale) => snapshot.project.fieldLabel(
-                  field.id,
-                  locale: requestedLocale,
-                ),
-              ),
-            ),
-          ),
-          jsonPayload: [
-            for (final field in snapshot.project.fieldDefinitions)
-              _jiraFieldPayload(
-                field,
-                project: snapshot.project,
-                locale: locale,
-              ),
-          ],
-        );
-      case 'statuses':
-        final snapshot = await repository.loadSnapshot();
-        final locale = _optionalLocale(results);
-        _validateProjectOption(results, snapshot.project);
-        return _ReadResponse(
-          text: _listText(
-            title: 'Statuses',
-            values: snapshot.project.statusDefinitions.map(
-              (status) => _metadataTextLabel(
-                canonicalName: status.name,
-                locale: locale,
-                localizedName: (requestedLocale) => snapshot.project
-                    .statusLabel(status.id, locale: requestedLocale),
-              ),
-            ),
-          ),
-          jsonPayload: [
-            for (final issueType in snapshot.project.issueTypeDefinitions)
-              <String, Object?>{
-                'id': issueType.id,
-                'name': issueType.name,
-                ..._localizedMetadataFields(
-                  snapshot.project.issueTypeLabelResolution(
-                    issueType.id,
-                    locale: locale,
-                  ),
-                  locale: locale,
-                ),
-                'subtask': _isSubtaskIssueType(issueType.id),
-                'statuses': [
-                  for (final status in snapshot.project.statusDefinitions)
-                    _jiraStatusPayload(
-                      status,
-                      project: snapshot.project,
-                      locale: locale,
-                    ),
-                ],
-              },
-          ],
-        );
-      case 'issue-types':
-        final snapshot = await repository.loadSnapshot();
-        final locale = _optionalLocale(results);
-        _validateProjectOption(results, snapshot.project);
-        return _ReadResponse(
-          text: _listText(
-            title: 'Issue types',
-            values: snapshot.project.issueTypeDefinitions.map(
-              (item) => _metadataTextLabel(
-                canonicalName: item.name,
-                locale: locale,
-                localizedName: (requestedLocale) => snapshot.project
-                    .issueTypeLabel(item.id, locale: requestedLocale),
-              ),
-            ),
-          ),
-          jsonPayload: [
-            for (final issueType in snapshot.project.issueTypeDefinitions)
-              _jiraIssueTypePayload(
-                issueType,
-                project: snapshot.project,
-                locale: locale,
-              ),
-          ],
-        );
-      case 'components':
-        final snapshot = await repository.loadSnapshot();
-        final locale = _optionalLocale(results);
-        _validateProjectOption(results, snapshot.project);
-        return _ReadResponse(
-          text: _listText(
-            title: 'Components',
-            values: snapshot.project.componentDefinitions.map(
-              (item) => _metadataTextLabel(
-                canonicalName: item.name,
-                locale: locale,
-                localizedName: (requestedLocale) => snapshot.project
-                    .componentLabel(item.id, locale: requestedLocale),
-              ),
-            ),
-          ),
-          jsonPayload: [
-            for (final component in snapshot.project.componentDefinitions)
-              _jiraComponentPayload(
-                component,
-                project: snapshot.project,
-                locale: locale,
-              ),
-          ],
-        );
-      case 'versions':
-        final snapshot = await repository.loadSnapshot();
-        final locale = _optionalLocale(results);
-        _validateProjectOption(results, snapshot.project);
-        return _ReadResponse(
-          text: _listText(
-            title: 'Versions',
-            values: snapshot.project.versionDefinitions.map(
-              (item) => _metadataTextLabel(
-                canonicalName: item.name,
-                locale: locale,
-                localizedName: (requestedLocale) => snapshot.project
-                    .versionLabel(item.id, locale: requestedLocale),
-              ),
-            ),
-          ),
-          jsonPayload: [
-            for (final version in snapshot.project.versionDefinitions)
-              _jiraVersionPayload(
-                version,
-                project: snapshot.project,
-                locale: locale,
-              ),
-          ],
-        );
+        return _ticketReadResponse(repository: repository, results: results);
       case 'link-types':
         return _ReadResponse(
           text: _listText(
@@ -2923,6 +2784,249 @@ extension _TrackStateCliCommands on TrackStateCli {
     }
   }
 
+  Future<RepositoryUser?> _connectReadUser({
+    required TrackStateRepository repository,
+    required _ResolvedTarget target,
+    required String resource,
+    required String branch,
+    required String token,
+  }) async {
+    if (target.type == TrackStateCliTargetType.hosted ||
+        resource == 'profile' ||
+        resource == 'user' ||
+        resource == 'account-by-email') {
+      return repository.connect(
+        RepositoryConnection(
+          repository: target.value,
+          branch: branch,
+          token: token,
+        ),
+      );
+    }
+    return null;
+  }
+
+  Future<_ReadResponse?> _buildMetadataReadResponse({
+    required TrackStateRepository repository,
+    required String resource,
+    required ArgResults results,
+  }) async {
+    switch (resource) {
+      case 'fields':
+        return _fieldsReadResponse(
+          await repository.loadSnapshot(),
+          _optionalLocale(results),
+        );
+      case 'statuses':
+        final snapshot = await repository.loadSnapshot();
+        _validateProjectOption(results, snapshot.project);
+        return _statusesReadResponse(snapshot, _optionalLocale(results));
+      case 'issue-types':
+        final snapshot = await repository.loadSnapshot();
+        _validateProjectOption(results, snapshot.project);
+        return _issueTypesReadResponse(snapshot, _optionalLocale(results));
+      case 'components':
+        final snapshot = await repository.loadSnapshot();
+        _validateProjectOption(results, snapshot.project);
+        return _componentsReadResponse(snapshot, _optionalLocale(results));
+      case 'versions':
+        final snapshot = await repository.loadSnapshot();
+        _validateProjectOption(results, snapshot.project);
+        return _versionsReadResponse(snapshot, _optionalLocale(results));
+    }
+    return null;
+  }
+
+  Future<_ReadResponse> _ticketReadResponse({
+    required TrackStateRepository repository,
+    required ArgResults results,
+  }) async {
+    final snapshot = await repository.loadSnapshot();
+    final key = _firstRequiredTrimmedOptionOrPositional(
+      results,
+      const ['key'],
+      results.rest,
+      0,
+    );
+    final locale = _optionalLocale(results);
+    TrackStateIssue? issue;
+    for (final item in snapshot.issues) {
+      if (item.key == key) {
+        issue = item;
+        break;
+      }
+    }
+    if (issue == null) {
+      throw _TrackStateCliException(
+        code: 'NOT_FOUND',
+        category: TrackStateCliErrorCategory.repository,
+        message: 'Issue "$key" was not found.',
+        exitCode: 4,
+        details: <String, Object?>{'key': key},
+      );
+    }
+    return _ReadResponse(
+      text: _ticketText(
+        issue: issue,
+        project: snapshot.project,
+        locale: locale,
+      ),
+      jsonPayload: _jiraTicketPayload(
+        issue: issue,
+        project: snapshot.project,
+        locale: locale,
+      ),
+    );
+  }
+
+  _ReadResponse _fieldsReadResponse(TrackerSnapshot snapshot, String? locale) {
+    return _ReadResponse(
+      text: _listText(
+        title: 'Fields',
+        values: snapshot.project.fieldDefinitions.map(
+          (field) => _metadataTextLabel(
+            canonicalName: field.name,
+            locale: locale,
+            localizedName: (requestedLocale) => snapshot.project.fieldLabel(
+              field.id,
+              locale: requestedLocale,
+            ),
+          ),
+        ),
+      ),
+      jsonPayload: [
+        for (final field in snapshot.project.fieldDefinitions)
+          _jiraFieldPayload(
+            field,
+            project: snapshot.project,
+            locale: locale,
+          ),
+      ],
+    );
+  }
+
+  _ReadResponse _statusesReadResponse(TrackerSnapshot snapshot, String? locale) {
+    return _ReadResponse(
+      text: _listText(
+        title: 'Statuses',
+        values: snapshot.project.statusDefinitions.map(
+          (status) => _metadataTextLabel(
+            canonicalName: status.name,
+            locale: locale,
+            localizedName: (requestedLocale) => snapshot.project.statusLabel(
+              status.id,
+              locale: requestedLocale,
+            ),
+          ),
+        ),
+      ),
+      jsonPayload: [
+        for (final issueType in snapshot.project.issueTypeDefinitions)
+          <String, Object?>{
+            'id': issueType.id,
+            'name': issueType.name,
+            ..._localizedMetadataFields(
+              snapshot.project.issueTypeLabelResolution(
+                issueType.id,
+                locale: locale,
+              ),
+              locale: locale,
+            ),
+            'subtask': _isSubtaskIssueType(issueType.id),
+            'statuses': [
+              for (final status in snapshot.project.statusDefinitions)
+                _jiraStatusPayload(
+                  status,
+                  project: snapshot.project,
+                  locale: locale,
+                ),
+            ],
+          },
+      ],
+    );
+  }
+
+  _ReadResponse _issueTypesReadResponse(
+    TrackerSnapshot snapshot,
+    String? locale,
+  ) {
+    return _ReadResponse(
+      text: _listText(
+        title: 'Issue types',
+        values: snapshot.project.issueTypeDefinitions.map(
+          (item) => _metadataTextLabel(
+            canonicalName: item.name,
+            locale: locale,
+            localizedName: (requestedLocale) =>
+                snapshot.project.issueTypeLabel(item.id, locale: requestedLocale),
+          ),
+        ),
+      ),
+      jsonPayload: [
+        for (final issueType in snapshot.project.issueTypeDefinitions)
+          _jiraIssueTypePayload(
+            issueType,
+            project: snapshot.project,
+            locale: locale,
+          ),
+      ],
+    );
+  }
+
+  _ReadResponse _componentsReadResponse(
+    TrackerSnapshot snapshot,
+    String? locale,
+  ) {
+    return _ReadResponse(
+      text: _listText(
+        title: 'Components',
+        values: snapshot.project.componentDefinitions.map(
+          (item) => _metadataTextLabel(
+            canonicalName: item.name,
+            locale: locale,
+            localizedName: (requestedLocale) =>
+                snapshot.project.componentLabel(item.id, locale: requestedLocale),
+          ),
+        ),
+      ),
+      jsonPayload: [
+        for (final component in snapshot.project.componentDefinitions)
+          _jiraComponentPayload(
+            component,
+            project: snapshot.project,
+            locale: locale,
+          ),
+      ],
+    );
+  }
+
+  _ReadResponse _versionsReadResponse(
+    TrackerSnapshot snapshot,
+    String? locale,
+  ) {
+    return _ReadResponse(
+      text: _listText(
+        title: 'Versions',
+        values: snapshot.project.versionDefinitions.map(
+          (item) => _metadataTextLabel(
+            canonicalName: item.name,
+            locale: locale,
+            localizedName: (requestedLocale) =>
+                snapshot.project.versionLabel(item.id, locale: requestedLocale),
+          ),
+        ),
+      ),
+      jsonPayload: [
+        for (final version in snapshot.project.versionDefinitions)
+          _jiraVersionPayload(
+            version,
+            project: snapshot.project,
+            locale: locale,
+          ),
+      ],
+    );
+  }
+
   Future<RepositoryUser> _resolveUserLookup({
     required RepositoryUser currentUser,
     required String requestedLogin,
@@ -2961,22 +3065,30 @@ extension _TrackStateCliCommands on TrackStateCli {
       return currentUser;
     }
     if (provider case final RepositoryUserLookup lookup) {
-      try {
-        return await lookup.lookupUserByEmail(requestedEmail);
-      } on TrackStateProviderException catch (error) {
-        throw _lookupNotFoundError(
-          field: 'email',
-          value: requestedEmail,
-          target: target,
-          reason: error.message,
-        );
-      }
+      return _lookupUserByEmail(lookup, requestedEmail, target);
     }
     throw _lookupNotFoundError(
       field: 'email',
       value: requestedEmail,
       target: target,
     );
+  }
+
+  Future<RepositoryUser> _lookupUserByEmail(
+    RepositoryUserLookup lookup,
+    String requestedEmail,
+    _ResolvedTarget target,
+  ) async {
+    try {
+      return await lookup.lookupUserByEmail(requestedEmail);
+    } on TrackStateProviderException catch (error) {
+      throw _lookupNotFoundError(
+        field: 'email',
+        value: requestedEmail,
+        target: target,
+        reason: error.message,
+      );
+    }
   }
 
   bool _matchesUserIdentity(RepositoryUser user, String candidate) {
@@ -3962,109 +4074,152 @@ extension _TrackStateCliCommands on TrackStateCli {
       return _mapCompatibilityError(error);
     }
     if (error is TrackStateProviderException) {
-      if (target.type == TrackStateCliTargetType.hosted &&
-          _looksLikeUnsupportedHostedLfsUpload(error.message)) {
-        return _TrackStateCliException(
-          code: 'UNSUPPORTED_OPERATION',
-          category: TrackStateCliErrorCategory.unsupported,
-          message: error.message,
-          exitCode: 5,
-          details: <String, Object?>{
-            'provider': target.provider,
-            'repository': target.value,
-            'reason': error.message,
-          },
-        );
-      }
-      final releaseCreationFailure = _mapReleaseCreationProviderError(
-        error,
-        target,
-      );
-      if (releaseCreationFailure != null) {
-        return releaseCreationFailure;
-      }
-      if (target.type == TrackStateCliTargetType.local &&
-          _looksLikeAttachmentStorageValidationFailure(error.message)) {
-        return _TrackStateCliException(
-          code: 'INVALID_REQUEST',
-          category: TrackStateCliErrorCategory.validation,
-          message: error.message,
-          exitCode: 4,
-          details: <String, Object?>{
-            'path': target.value,
-            'reason': error.message,
-          },
-        );
-      }
-      if (target.type == TrackStateCliTargetType.local &&
-          _looksLikeRepositoryIdentityValidationFailure(error.message)) {
-        return _TrackStateCliException(
-          code: 'INVALID_REQUEST',
-          category: TrackStateCliErrorCategory.validation,
-          message: error.message,
-          exitCode: 4,
-          details: <String, Object?>{
-            'path': target.value,
-            'reason': error.message,
-          },
-        );
-      }
-      if (_looksLikeAuthenticationFailure(error.message)) {
-        return _TrackStateCliException(
-          code: 'AUTHENTICATION_FAILED',
-          category: TrackStateCliErrorCategory.auth,
-          message: 'Authentication is required for the selected provider.',
-          exitCode: 3,
-          details: <String, Object?>{
-            if (target.type == TrackStateCliTargetType.local)
-              'path': target.value
-            else
-              'repository': target.value,
-            'provider': target.provider,
-            'reason': error.message,
-          },
-        );
-      }
-      return target.type == TrackStateCliTargetType.hosted
-          ? _mapHostedProviderError(error, target)
-          : _TrackStateCliException(
-              code: 'REPOSITORY_OPEN_FAILED',
-              category: TrackStateCliErrorCategory.repository,
-              message: action,
-              exitCode: 4,
-              details: <String, Object?>{
-                'path': target.value,
-                'reason': error.message,
-              },
-            );
+      return _mapProviderCommandError(error, target, action: action);
     }
     if (error is TrackStateRepositoryException) {
-      if (target.type == TrackStateCliTargetType.hosted &&
-          _looksLikeUnsupportedHostedLfsUpload(error.message)) {
-        return _TrackStateCliException(
-          code: 'UNSUPPORTED_OPERATION',
-          category: TrackStateCliErrorCategory.unsupported,
-          message: error.message,
-          exitCode: 5,
-          details: <String, Object?>{
-            'provider': target.provider,
-            'repository': target.value,
-            'reason': error.message,
-          },
-        );
-      }
+      return _mapRepositoryExceptionError(error, target, action: action);
+    }
+    return _unexpectedCliError(error);
+  }
+
+  _TrackStateCliException _mapProviderCommandError(
+    TrackStateProviderException error,
+    _ResolvedTarget target, {
+    required String action,
+  }) {
+    if (target.type == TrackStateCliTargetType.hosted &&
+        _looksLikeUnsupportedHostedLfsUpload(error.message)) {
+      return _unsupportedHostedLfsUploadError(error.message, target);
+    }
+    final releaseCreationFailure = _mapReleaseCreationProviderError(
+      error,
+      target,
+    );
+    if (releaseCreationFailure != null) {
+      return releaseCreationFailure;
+    }
+    final localValidationFailure = _mapLocalProviderValidationError(
+      error,
+      target,
+    );
+    if (localValidationFailure != null) {
+      return localValidationFailure;
+    }
+    if (_looksLikeAuthenticationFailure(error.message)) {
+      return _mapAuthenticationFailureError(error, target);
+    }
+    return _mapProviderOpenError(
+      error,
+      target,
+      localMessage: action,
+      localDetails: <String, Object?>{
+        'path': target.value,
+        'reason': error.message,
+      },
+    );
+  }
+
+  _TrackStateCliException? _mapLocalProviderValidationError(
+    TrackStateProviderException error,
+    _ResolvedTarget target,
+  ) {
+    if (target.type != TrackStateCliTargetType.local) {
+      return null;
+    }
+    if (_looksLikeAttachmentStorageValidationFailure(error.message) ||
+        _looksLikeRepositoryIdentityValidationFailure(error.message)) {
       return _TrackStateCliException(
-        code: 'REPOSITORY_OPEN_FAILED',
-        category: TrackStateCliErrorCategory.repository,
-        message: action,
+        code: 'INVALID_REQUEST',
+        category: TrackStateCliErrorCategory.validation,
+        message: error.message,
         exitCode: 4,
         details: <String, Object?>{
-          'provider': target.provider,
-          'target': target.value,
+          'path': target.value,
           'reason': error.message,
         },
       );
     }
+    return null;
+  }
+
+  _TrackStateCliException _mapAuthenticationFailureError(
+    TrackStateProviderException error,
+    _ResolvedTarget target,
+  ) {
+    return _TrackStateCliException(
+      code: 'AUTHENTICATION_FAILED',
+      category: TrackStateCliErrorCategory.auth,
+      message: 'Authentication is required for the selected provider.',
+      exitCode: 3,
+      details: <String, Object?>{
+        if (target.type == TrackStateCliTargetType.local)
+          'path': target.value
+        else
+          'repository': target.value,
+        'provider': target.provider,
+        'reason': error.message,
+      },
+    );
+  }
+
+  _TrackStateCliException _mapProviderOpenError(
+    TrackStateProviderException error,
+    _ResolvedTarget target, {
+    required String localMessage,
+    required Map<String, Object?> localDetails,
+  }) {
+    if (target.type == TrackStateCliTargetType.hosted) {
+      return _mapHostedProviderError(error, target);
+    }
+    return _TrackStateCliException(
+      code: 'REPOSITORY_OPEN_FAILED',
+      category: TrackStateCliErrorCategory.repository,
+      message: localMessage,
+      exitCode: 4,
+      details: localDetails,
+    );
+  }
+
+  _TrackStateCliException _mapRepositoryExceptionError(
+    TrackStateRepositoryException error,
+    _ResolvedTarget target, {
+    required String action,
+  }) {
+    if (target.type == TrackStateCliTargetType.hosted &&
+        _looksLikeUnsupportedHostedLfsUpload(error.message)) {
+      return _unsupportedHostedLfsUploadError(error.message, target);
+    }
+    return _TrackStateCliException(
+      code: 'REPOSITORY_OPEN_FAILED',
+      category: TrackStateCliErrorCategory.repository,
+      message: action,
+      exitCode: 4,
+      details: <String, Object?>{
+        'provider': target.provider,
+        'target': target.value,
+        'reason': error.message,
+      },
+    );
+  }
+
+  _TrackStateCliException _unsupportedHostedLfsUploadError(
+    String message,
+    _ResolvedTarget target,
+  ) {
+    return _TrackStateCliException(
+      code: 'UNSUPPORTED_OPERATION',
+      category: TrackStateCliErrorCategory.unsupported,
+      message: message,
+      exitCode: 5,
+      details: <String, Object?>{
+        'provider': target.provider,
+        'repository': target.value,
+        'reason': message,
+      },
+    );
+  }
+
+  _TrackStateCliException _unexpectedCliError(Object error) {
     return _TrackStateCliException(
       code: 'UNEXPECTED_ERROR',
       category: TrackStateCliErrorCategory.validation,
@@ -4087,9 +4242,12 @@ extension _TrackStateCliCommands on TrackStateCli {
     if (!normalized.contains('git lfs')) {
       return false;
     }
-    return normalized.contains('not implemented') ||
-        normalized.contains('not yet implemented') ||
-        normalized.contains('download-only');
+    const unsupportedPhrases = [
+      'not implemented',
+      'not yet implemented',
+      'download-only',
+    ];
+    return unsupportedPhrases.any(normalized.contains);
   }
 
   String _sanitizeAttachmentName(String value) => value
@@ -4417,20 +4575,24 @@ extension _TrackStateCliCommands on TrackStateCli {
         details: <String, Object?>{'jql': jql},
       );
     }
+    return _mapSearchRepositoryError(error, target);
+  }
+
+  _TrackStateCliException _mapSearchRepositoryError(
+    Object error,
+    _ResolvedTarget target,
+  ) {
     if (error is TrackStateProviderException) {
-      return target.type == TrackStateCliTargetType.hosted
-          ? _mapHostedProviderError(error, target)
-          : _TrackStateCliException(
-              code: 'REPOSITORY_OPEN_FAILED',
-              category: TrackStateCliErrorCategory.repository,
-              message:
-                  'Local repository search could not be opened for "${target.value}".',
-              exitCode: 4,
-              details: <String, Object?>{
-                'path': target.value,
-                'reason': error.message,
-              },
-            );
+      return _mapProviderOpenError(
+        error,
+        target,
+        localMessage:
+            'Local repository search could not be opened for "${target.value}".',
+        localDetails: <String, Object?>{
+          'path': target.value,
+          'reason': error.message,
+        },
+      );
     }
     if (error is TrackStateRepositoryException) {
       return _TrackStateCliException(
@@ -4445,13 +4607,7 @@ extension _TrackStateCliCommands on TrackStateCli {
         },
       );
     }
-    return _TrackStateCliException(
-      code: 'UNEXPECTED_ERROR',
-      category: TrackStateCliErrorCategory.validation,
-      message: 'TrackState CLI failed unexpectedly.',
-      exitCode: 1,
-      details: <String, Object?>{'error': error.toString()},
-    );
+    return _unexpectedCliError(error);
   }
 
   _TrackStateCliException _mapReadError(
@@ -4462,21 +4618,26 @@ extension _TrackStateCliCommands on TrackStateCli {
     if (error is _TrackStateCliException) {
       return error;
     }
+    return _mapReadFailure(error, target, resource: resource);
+  }
+
+  _TrackStateCliException _mapReadFailure(
+    Object error,
+    _ResolvedTarget target, {
+    required String resource,
+  }) {
     if (error is TrackStateProviderException) {
-      return target.type == TrackStateCliTargetType.hosted
-          ? _mapHostedProviderError(error, target)
-          : _TrackStateCliException(
-              code: 'REPOSITORY_OPEN_FAILED',
-              category: TrackStateCliErrorCategory.repository,
-              message:
-                  'Local repository read could not be opened for "${target.value}".',
-              exitCode: 4,
-              details: <String, Object?>{
-                'path': target.value,
-                'resource': resource,
-                'reason': error.message,
-              },
-            );
+      return _mapProviderOpenError(
+        error,
+        target,
+        localMessage:
+            'Local repository read could not be opened for "${target.value}".',
+        localDetails: <String, Object?>{
+          'path': target.value,
+          'resource': resource,
+          'reason': error.message,
+        },
+      );
     }
     if (error is TrackStateRepositoryException) {
       return _TrackStateCliException(
@@ -4492,13 +4653,7 @@ extension _TrackStateCliCommands on TrackStateCli {
         },
       );
     }
-    return _TrackStateCliException(
-      code: 'UNEXPECTED_ERROR',
-      category: TrackStateCliErrorCategory.validation,
-      message: 'TrackState CLI failed unexpectedly.',
-      exitCode: 1,
-      details: <String, Object?>{'error': error.toString()},
-    );
+    return _unexpectedCliError(error);
   }
 
   ArgParser _mutationParser() => ArgParser(allowTrailingOptions: false)
@@ -4649,7 +4804,18 @@ extension _TrackStateCliCommands on TrackStateCli {
     final rawJson = _trimmedOption(results, 'json');
     final rawFieldsJson = _trimmedOption(results, 'fieldsJson');
     final projectKey = _trimmedOption(results, 'project');
+    _requireSingleJiraPayloadJsonOption(rawJson, rawFieldsJson);
+    if (rawFieldsJson != null) {
+      return <String, Object?>{
+        if (projectKey != null) 'project': projectKey,
+        'fields': _parseJsonObject(rawFieldsJson, option: 'fieldsJson'),
+      };
+    }
+    final payload = _parseJsonObject(rawJson!, option: 'json');
+    return _mergeJiraProjectIntoPayload(payload, projectKey);
+  }
 
+  void _requireSingleJiraPayloadJsonOption(String? rawJson, String? rawFieldsJson) {
     if (rawJson == null && rawFieldsJson == null) {
       throw _TrackStateCliException(
         code: 'INVALID_ARGUMENT',
@@ -4661,8 +4827,7 @@ extension _TrackStateCliCommands on TrackStateCli {
         },
       );
     }
-
-    if (rawJson != null && rawFieldsJson != null) {
+    if (_hasBothJiraPayloadJsonOptions(rawJson, rawFieldsJson)) {
       throw _TrackStateCliException(
         code: 'INVALID_ARGUMENT',
         category: TrackStateCliErrorCategory.validation,
@@ -4673,24 +4838,22 @@ extension _TrackStateCliCommands on TrackStateCli {
         },
       );
     }
+  }
 
-    if (rawFieldsJson != null) {
-      return <String, Object?>{
-        if (projectKey != null) 'project': projectKey,
-        'fields': _parseJsonObject(rawFieldsJson, option: 'fieldsJson'),
-      };
-    }
+  bool _hasBothJiraPayloadJsonOptions(String? rawJson, String? rawFieldsJson) =>
+      rawJson != null && rawFieldsJson != null;
 
-    final payload = _parseJsonObject(rawJson!, option: 'json');
+  Map<String, Object?> _mergeJiraProjectIntoPayload(
+    Map<String, Object?> payload,
+    String? projectKey,
+  ) {
     if (projectKey == null) {
       return payload;
     }
-
     final payloadProject =
         _jiraScalarString(_jiraPayloadFields(payload)['project']) ??
-        _jiraScalarString(payload['project']);
-    if (payloadProject != null &&
-        payloadProject.toLowerCase() != projectKey.toLowerCase()) {
+            _jiraScalarString(payload['project']);
+    if (_jiraProjectConflictsWithPayload(payloadProject, projectKey)) {
       throw _TrackStateCliException(
         code: 'INVALID_ARGUMENT',
         category: TrackStateCliErrorCategory.validation,
@@ -4703,12 +4866,18 @@ extension _TrackStateCliCommands on TrackStateCli {
         },
       );
     }
-
     return <String, Object?>{
       ...payload,
       if (!payload.containsKey('project')) 'project': projectKey,
     };
   }
+
+  bool _jiraProjectConflictsWithPayload(
+    String? payloadProject,
+    String projectKey,
+  ) =>
+      payloadProject != null &&
+      payloadProject.toLowerCase() != projectKey.toLowerCase();
 
   Map<String, Object?> _parseJsonObject(String raw, {required String option}) {
     try {
@@ -4783,21 +4952,16 @@ extension _TrackStateCliCommands on TrackStateCli {
     if (error is _TrackStateCliException) {
       return error;
     }
+    return _mapNonCliMutationError(error, target, commandName: commandName);
+  }
+
+  _TrackStateCliException _mapNonCliMutationError(
+    Object error,
+    _ResolvedTarget target, {
+    required String commandName,
+  }) {
     if (error is TrackStateProviderException) {
-      return target.type == TrackStateCliTargetType.hosted
-          ? _mapHostedProviderError(error, target)
-          : _TrackStateCliException(
-              code: 'REPOSITORY_OPEN_FAILED',
-              category: TrackStateCliErrorCategory.repository,
-              message:
-                  'Local repository mutation could not be opened for "${target.value}".',
-              exitCode: 4,
-              details: <String, Object?>{
-                'path': target.value,
-                'command': commandName,
-                'reason': error.message,
-              },
-            );
+      return _mapProviderMutationError(error, target, commandName: commandName);
     }
     if (error is TrackStateRepositoryException) {
       return _TrackStateCliException(
@@ -4820,6 +4984,28 @@ extension _TrackStateCliCommands on TrackStateCli {
       exitCode: 1,
       details: <String, Object?>{'error': error.toString()},
     );
+  }
+
+  _TrackStateCliException _mapProviderMutationError(
+    TrackStateProviderException error,
+    _ResolvedTarget target, {
+    required String commandName,
+  }) {
+    if (target.type != TrackStateCliTargetType.hosted) {
+      return _TrackStateCliException(
+        code: 'REPOSITORY_OPEN_FAILED',
+        category: TrackStateCliErrorCategory.repository,
+        message:
+            'Local repository mutation could not be opened for "${target.value}".',
+        exitCode: 4,
+        details: <String, Object?>{
+          'path': target.value,
+          'command': commandName,
+          'reason': error.message,
+        },
+      );
+    }
+    return _mapHostedProviderError(error, target);
   }
 
   T _requireMutationSuccess<T>(IssueMutationResult<T> result) {
@@ -4972,48 +5158,58 @@ extension _TrackStateCliCommands on TrackStateCli {
   }) {
     final explicitParent = _trimmedOption(results, 'parent');
     final explicitEpic = _trimmedOption(results, 'epic');
-    String? fieldParent;
-    String? fieldEpic;
-    for (final assignment in fields) {
-      if (assignment.field.canonicalKey == 'parent') {
-        fieldParent = assignment.value?.toString();
-      } else if (assignment.field.canonicalKey == 'epic') {
-        fieldEpic = assignment.value?.toString();
-      }
-    }
-    if (explicitParent != null &&
-        fieldParent != null &&
-        explicitParent != fieldParent) {
-      throw _TrackStateCliException(
-        code: 'INVALID_ARGUMENT',
-        category: TrackStateCliErrorCategory.validation,
-        message: 'Conflicting parent values were provided.',
-        exitCode: 2,
-        details: <String, Object?>{
-          'explicitParent': explicitParent,
-          'fieldParent': fieldParent,
-        },
-      );
-    }
-    if (explicitEpic != null &&
-        fieldEpic != null &&
-        explicitEpic != fieldEpic) {
-      throw _TrackStateCliException(
-        code: 'INVALID_ARGUMENT',
-        category: TrackStateCliErrorCategory.validation,
-        message: 'Conflicting epic values were provided.',
-        exitCode: 2,
-        details: <String, Object?>{
-          'explicitEpic': explicitEpic,
-          'fieldEpic': fieldEpic,
-        },
-      );
-    }
+    final fieldParent = _hierarchyFieldValue(fields, 'parent');
+    final fieldEpic = _hierarchyFieldValue(fields, 'epic');
+    _rejectConflictingHierarchyValue(
+      explicitParent,
+      fieldParent,
+      label: 'parent',
+    );
+    _rejectConflictingHierarchyValue(explicitEpic, fieldEpic, label: 'epic');
     return _ResolvedHierarchyInput(
       parentKey: explicitParent ?? fieldParent,
       epicKey: explicitEpic ?? fieldEpic,
     );
   }
+
+  String? _hierarchyFieldValue(
+    List<_ResolvedMutationAssignment> fields,
+    String canonicalKey,
+  ) {
+    String? value;
+    for (final assignment in fields) {
+      if (assignment.field.canonicalKey == canonicalKey) {
+        value = assignment.value?.toString();
+      }
+    }
+    return value;
+  }
+
+  void _rejectConflictingHierarchyValue(
+    String? explicitValue,
+    String? fieldValue, {
+    required String label,
+  }) {
+    if (_hierarchyValuesCompatible(explicitValue, fieldValue)) {
+      return;
+    }
+    final capitalized = label[0].toUpperCase() + label.substring(1);
+    throw _TrackStateCliException(
+      code: 'INVALID_ARGUMENT',
+      category: TrackStateCliErrorCategory.validation,
+      message: 'Conflicting $label values were provided.',
+      exitCode: 2,
+      details: <String, Object?>{
+        'explicit$capitalized': explicitValue,
+        'field$capitalized': fieldValue,
+      },
+    );
+  }
+
+  bool _hierarchyValuesCompatible(String? explicitValue, String? fieldValue) =>
+      explicitValue == null ||
+      fieldValue == null ||
+      explicitValue == fieldValue;
 
   _ResolvedHierarchyInput _resolveJiraParentReference(
     TrackerSnapshot snapshot,
@@ -5127,9 +5323,7 @@ extension _TrackStateCliCommands on TrackStateCli {
     if (doubleValue != null) {
       return doubleValue;
     }
-    if ((value.startsWith('{') && value.endsWith('}')) ||
-        (value.startsWith('[') && value.endsWith(']')) ||
-        (value.startsWith('"') && value.endsWith('"'))) {
+    if (_looksLikeJsonLiteral(value)) {
       try {
         return jsonDecode(value);
       } on FormatException {
@@ -5138,6 +5332,11 @@ extension _TrackStateCliCommands on TrackStateCli {
     }
     return rawValue.trimRight();
   }
+
+  bool _looksLikeJsonLiteral(String value) =>
+      (value.startsWith('{') && value.endsWith('}')) ||
+      (value.startsWith('[') && value.endsWith(']')) ||
+      (value.startsWith('"') && value.endsWith('"'));
 
   _TicketCreateRequest _parseJiraCreatePayload(
     Map<String, Object?> payload,
@@ -5259,31 +5458,48 @@ extension _TrackStateCliCommands on TrackStateCli {
     if (value == null) {
       return null;
     }
-    if (value is String) {
-      return value.trim().ifEmpty('');
-    }
     if (value is Map<Object?, Object?>) {
-      return (value['accountId'] ??
-              value['name'] ??
-              value['login'] ??
-              value['displayName'])
-          ?.toString()
-          .trim()
-          .ifEmpty('');
+      return _jiraUserMapIdentifier(value);
     }
     return value.toString().trim().ifEmpty('');
   }
 
+  String? _jiraUserMapIdentifier(Map<Object?, Object?> value) {
+    for (final key in const <String>[
+      'accountId',
+      'name',
+      'login',
+      'displayName',
+    ]) {
+      final identifier = value[key];
+      if (identifier != null) {
+        return identifier.toString().trim().ifEmpty('');
+      }
+    }
+    return null;
+  }
+
   List<String> _jiraStringList(Object? value) {
+    if (value is List<Object?>) {
+      return _jiraStringListFromItems(value);
+    }
+    return _jiraSingleStringList(value);
+  }
+
+  List<String> _jiraStringListFromItems(List<Object?> items) {
+    final values = <String>[];
+    for (final item in items) {
+      final scalar = _jiraScalarString(item);
+      if (scalar != null) {
+        values.add(scalar);
+      }
+    }
+    return values;
+  }
+
+  List<String> _jiraSingleStringList(Object? value) {
     if (value == null) {
       return const <String>[];
-    }
-    if (value is List<Object?>) {
-      return [
-        for (final item in value)
-          if ((_jiraScalarString(item) ?? '').isNotEmpty)
-            _jiraScalarString(item)!,
-      ];
     }
     final single = _jiraScalarString(value);
     return single == null ? const <String>[] : <String>[single];
@@ -6064,7 +6280,12 @@ extension _TrackStateCliCommands on TrackStateCli {
   ].join('\n');
   String _readHelpText(String? resource, ArgParser? parser) {
     if (resource == null || parser == null) {
-      return [
+      return _readHelpOverviewText();
+    }
+    return _readResourceHelpText(resource, parser);
+  }
+
+  String _readHelpOverviewText() => [
         'trackstate read <resource>',
         '',
         'Read tracker metadata and tickets as raw Jira-shaped JSON.',
@@ -6099,8 +6320,8 @@ extension _TrackStateCliCommands on TrackStateCli {
         '  trackstate link-types list',
         '  trackstate issue-link-types list',
       ].join('\n');
-    }
 
+  String _readResourceHelpText(String resource, ArgParser parser) {
     final usage = switch (resource) {
       'ticket' =>
         '  trackstate read ticket --key TRACK-1 [--locale fr] [--path /repo] [--output json|text]',
@@ -6133,7 +6354,7 @@ extension _TrackStateCliCommands on TrackStateCli {
       _ =>
         '  JSON success output matches the equivalent Jira response family and omits TrackState-only wrappers.',
     };
-    return [
+    final lines = <String>[
       'trackstate read $resource',
       '',
       'Usage:',
@@ -6144,15 +6365,23 @@ extension _TrackStateCliCommands on TrackStateCli {
       '',
       'Notes:',
       notes,
-      if (resource == 'profile' || resource == 'user') '',
-      if (resource == 'profile' || resource == 'user')
-        'Credential precedence for hosted targets:',
-      if (resource == 'profile' || resource == 'user') '  1. --token',
-      if (resource == 'profile' || resource == 'user')
-        '  2. $trackStateCliTokenEnvironmentVariable',
-      if (resource == 'profile' || resource == 'user') '  3. gh auth token',
-    ].join('\n');
+    ];
+    if (_usesHostedCredentialPrecedence(resource)) {
+      lines.addAll(_hostedCredentialPrecedenceHelpLines);
+    }
+    return lines.join('\n');
   }
+
+  bool _usesHostedCredentialPrecedence(String resource) =>
+      resource == 'profile' || resource == 'user';
+
+  List<String> get _hostedCredentialPrecedenceHelpLines => [
+        '',
+        'Credential precedence for hosted targets:',
+        '  1. --token',
+        '  2. $trackStateCliTokenEnvironmentVariable',
+        '  3. gh auth token',
+      ];
 
   String _executeRequestHelpText(ArgParser parser) => [
     'jira_execute_request',

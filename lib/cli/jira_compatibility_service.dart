@@ -105,6 +105,18 @@ class JiraCompatibilityRequestService {
     required Map<String, Object?>? body,
   }) {
     final normalizedMethod = method.trim().toUpperCase();
+    final normalizedPath = _normalizePath(path);
+    _ensureSupportedRequestMethod(normalizedMethod);
+    _ensureNonAttachmentPath(normalizedPath);
+    return _validateKnownPathRequest(
+      method: normalizedMethod,
+      path: normalizedPath,
+      query: query,
+      body: body,
+    );
+  }
+
+  void _ensureSupportedRequestMethod(String normalizedMethod) {
     if (!const <String>{
       'GET',
       'POST',
@@ -117,8 +129,9 @@ class JiraCompatibilityRequestService {
             'jira_execute_request only supports GET, POST, PUT, and DELETE methods.',
       );
     }
+  }
 
-    final normalizedPath = _normalizePath(path);
+  void _ensureNonAttachmentPath(String normalizedPath) {
     if (normalizedPath.contains('/attachment/')) {
       throw const JiraCompatibilityRequestException(
         code: 'UNSUPPORTED_REQUEST',
@@ -126,124 +139,168 @@ class JiraCompatibilityRequestService {
             'Attachment and binary Jira paths are not supported through jira_execute_request. Use the dedicated attachment commands instead.',
       );
     }
+  }
 
-    if (RegExp(r'^/rest/api/(2|3)/search$').hasMatch(normalizedPath)) {
-      if (normalizedMethod != 'GET' && normalizedMethod != 'POST') {
-        throw JiraCompatibilityRequestException(
-          code: 'UNSUPPORTED_REQUEST',
-          message:
-              'jira_execute_request does not support $normalizedMethod $normalizedPath.',
-        );
-      }
-      final payload = <String, Object?>{...query, ...?body};
-      _ensureOnlySupportedKeys(payload, const <String>{
-        'jql',
-        'startAt',
-        'maxResults',
-        'fields',
-      }, path: normalizedPath);
-      return _ValidatedSearchRequest(
-        path: normalizedPath,
-        method: normalizedMethod,
-        jql: _requiredString(payload, 'jql', path: normalizedPath),
-        startAt:
-            _readNonNegativeInt(
-              payload['startAt'],
-              'startAt',
-              path: normalizedPath,
-            ) ??
-            0,
-        maxResults:
-            _readNonNegativeInt(
-              payload['maxResults'],
-              'maxResults',
-              path: normalizedPath,
-            ) ??
-            50,
-        requestedFields: _parseFieldSelection(
-          payload['fields'],
-          path: normalizedPath,
-        ),
+  _ValidatedCompatibilityRequest _validateKnownPathRequest({
+    required String method,
+    required String path,
+    required Map<String, String> query,
+    required Map<String, Object?>? body,
+  }) {
+    if (RegExp(r'^/rest/api/(2|3)/search$').hasMatch(path)) {
+      return _validateSearchRequest(
+        method: method,
+        path: path,
+        query: query,
+        body: body,
       );
     }
-
     final issueMatch = RegExp(
       r'^/rest/api/(2|3)/issue/([^/]+)$',
-    ).firstMatch(normalizedPath);
+    ).firstMatch(path);
     if (issueMatch != null) {
-      if (normalizedMethod != 'GET') {
-        throw JiraCompatibilityRequestException(
-          code: 'UNSUPPORTED_REQUEST',
-          message:
-              'jira_execute_request does not support $normalizedMethod $normalizedPath.',
-        );
-      }
-      if (body != null && body.isNotEmpty) {
-        throw JiraCompatibilityRequestException(
-          code: 'INVALID_REQUEST',
-          message: 'GET $normalizedPath does not accept a request body.',
-        );
-      }
-      _ensureOnlySupportedKeys(query, const <String>{
-        'fields',
-      }, path: normalizedPath);
-      return _ValidatedIssueRequest(
-        path: normalizedPath,
-        method: normalizedMethod,
-        issueKey: Uri.decodeComponent(issueMatch.group(2)!),
-        requestedFields: _parseFieldSelection(
-          query['fields'],
-          path: normalizedPath,
-        ),
+      return _validateIssueRequest(
+        method: method,
+        path: path,
+        query: query,
+        body: body,
+        issueMatch: issueMatch,
       );
     }
-
     final commentMatch = RegExp(
       r'^/rest/api/(2|3)/issue/([^/]+)/comment$',
-    ).firstMatch(normalizedPath);
+    ).firstMatch(path);
     if (commentMatch != null) {
-      if (normalizedMethod != 'GET') {
-        throw JiraCompatibilityRequestException(
-          code: 'UNSUPPORTED_REQUEST',
-          message:
-              'jira_execute_request does not support $normalizedMethod $normalizedPath.',
-        );
-      }
-      if (body != null && body.isNotEmpty) {
-        throw JiraCompatibilityRequestException(
-          code: 'INVALID_REQUEST',
-          message: 'GET $normalizedPath does not accept a request body.',
-        );
-      }
-      _ensureOnlySupportedKeys(query, const <String>{
-        'startAt',
-        'maxResults',
-      }, path: normalizedPath);
-      return _ValidatedCommentRequest(
-        path: normalizedPath,
-        method: normalizedMethod,
-        issueKey: Uri.decodeComponent(commentMatch.group(2)!),
-        startAt:
-            _readNonNegativeInt(
-              query['startAt'],
-              'startAt',
-              path: normalizedPath,
-            ) ??
-            0,
-        maxResults: _readNonNegativeInt(
-          query['maxResults'],
-          'maxResults',
-          path: normalizedPath,
-        ),
+      return _validateCommentRequest(
+        method: method,
+        path: path,
+        query: query,
+        body: body,
+        commentMatch: commentMatch,
       );
     }
-
     throw JiraCompatibilityRequestException(
       code: 'UNSUPPORTED_REQUEST',
       message:
-          'jira_execute_request does not support "$normalizedPath". Supported paths: '
+          'jira_execute_request does not support "$path". Supported paths: '
           '/rest/api/2/search, /rest/api/3/search, /rest/api/2/issue/{key}, '
           '/rest/api/3/issue/{key}, and /rest/api/2|3/issue/{key}/comment.',
+    );
+  }
+
+  void _ensureMethodSupportedOnPath(
+    String method,
+    String path,
+    Set<String> supportedMethods,
+  ) {
+    if (!supportedMethods.contains(method)) {
+      throw JiraCompatibilityRequestException(
+        code: 'UNSUPPORTED_REQUEST',
+        message: 'jira_execute_request does not support $method $path.',
+      );
+    }
+  }
+
+  void _ensureGetWithoutBody(Map<String, Object?>? body, String path) {
+    if (body != null && body.isNotEmpty) {
+      throw JiraCompatibilityRequestException(
+        code: 'INVALID_REQUEST',
+        message: 'GET $path does not accept a request body.',
+      );
+    }
+  }
+
+  _ValidatedSearchRequest _validateSearchRequest({
+    required String method,
+    required String path,
+    required Map<String, String> query,
+    required Map<String, Object?>? body,
+  }) {
+    _ensureMethodSupportedOnPath(method, path, const <String>{'GET', 'POST'});
+    final payload = <String, Object?>{...query, ...?body};
+    _ensureOnlySupportedKeys(payload, const <String>{
+      'jql',
+      'startAt',
+      'maxResults',
+      'fields',
+    }, path: path);
+    return _ValidatedSearchRequest(
+      path: path,
+      method: method,
+      jql: _requiredString(payload, 'jql', path: path),
+      startAt:
+          _readNonNegativeInt(
+            payload['startAt'],
+            'startAt',
+            path: path,
+          ) ??
+          0,
+      maxResults:
+          _readNonNegativeInt(
+            payload['maxResults'],
+            'maxResults',
+            path: path,
+          ) ??
+          50,
+      requestedFields: _parseFieldSelection(
+        payload['fields'],
+        path: path,
+      ),
+    );
+  }
+
+  _ValidatedIssueRequest _validateIssueRequest({
+    required String method,
+    required String path,
+    required Map<String, String> query,
+    required Map<String, Object?>? body,
+    required RegExpMatch issueMatch,
+  }) {
+    _ensureMethodSupportedOnPath(method, path, const <String>{'GET'});
+    _ensureGetWithoutBody(body, path);
+    _ensureOnlySupportedKeys(query, const <String>{
+      'fields',
+    }, path: path);
+    return _ValidatedIssueRequest(
+      path: path,
+      method: method,
+      issueKey: Uri.decodeComponent(issueMatch.group(2)!),
+      requestedFields: _parseFieldSelection(
+        query['fields'],
+        path: path,
+      ),
+    );
+  }
+
+  _ValidatedCommentRequest _validateCommentRequest({
+    required String method,
+    required String path,
+    required Map<String, String> query,
+    required Map<String, Object?>? body,
+    required RegExpMatch commentMatch,
+  }) {
+    _ensureMethodSupportedOnPath(method, path, const <String>{'GET'});
+    _ensureGetWithoutBody(body, path);
+    _ensureOnlySupportedKeys(query, const <String>{
+      'startAt',
+      'maxResults',
+    }, path: path);
+    return _ValidatedCommentRequest(
+      path: path,
+      method: method,
+      issueKey: Uri.decodeComponent(commentMatch.group(2)!),
+      startAt:
+          _readNonNegativeInt(
+            query['startAt'],
+            'startAt',
+            path: path,
+          ) ??
+          0,
+      maxResults: _readNonNegativeInt(
+        query['maxResults'],
+        'maxResults',
+        path: path,
+      ),
     );
   }
 

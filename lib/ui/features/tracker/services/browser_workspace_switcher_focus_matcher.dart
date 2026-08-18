@@ -67,14 +67,11 @@ bool browserWorkspaceSwitcherShouldPreventDefaultKey({
   required String key,
   required Iterable<BrowserWorkspaceSwitcherFocusAncestorSnapshot> ancestors,
 }) {
-  switch (key) {
-    case 'ArrowDown':
-    case 'ArrowUp':
-      return browserFocusWithinWorkspaceSwitcher(ancestors: ancestors);
-    case 'Home':
-    case 'End':
-      return browserFocusWithinWorkspaceSwitcherRow(ancestors: ancestors);
-    default:
-      return false;
+  if (key == 'ArrowDown' || key == 'ArrowUp') {
+    return browserFocusWithinWorkspaceSwitcher(ancestors: ancestors);
   }
+  if (key == 'Home' || key == 'End') {
+    return browserFocusWithinWorkspaceSwitcherRow(ancestors: ancestors);
+  }
+  return false;
 }

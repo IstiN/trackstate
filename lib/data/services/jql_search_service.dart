@@ -123,19 +123,7 @@ class _JqlParser {
       caseSensitive: false,
     ).firstMatch(clause);
     if (emptyMatch != null) {
-      final field = _resolveField(emptyMatch.group(1)!);
-      final operatorText = emptyMatch.group(2)!.toUpperCase();
-      if (field != _SupportedField.assignee &&
-          field != _SupportedField.parent &&
-          field != _SupportedField.epic) {
-        throw JqlSearchException(
-          'Field "${emptyMatch.group(1)}" does not support $operatorText.',
-        );
-      }
-      return _EmptyJqlClause(
-        field: field,
-        expectsEmpty: operatorText == 'IS EMPTY',
-      );
+      return _parseEmptyClause(emptyMatch);
     }
 
     final textSearchMatch = RegExp(
@@ -143,18 +131,7 @@ class _JqlParser {
       caseSensitive: false,
     ).firstMatch(clause);
     if (textSearchMatch != null) {
-      final field = _resolveField(textSearchMatch.group(1)!);
-      final operatorText = textSearchMatch.group(2)!;
-      if (field != _SupportedField.text) {
-        throw JqlSearchException(
-          'Field "${textSearchMatch.group(1)}" does not support $operatorText.',
-        );
-      }
-      final value = _unquote(textSearchMatch.group(3)!.trim());
-      if (value.isEmpty) {
-        throw JqlSearchException('Clause "$clause" is missing a value.');
-      }
-      return _TextSearchClause(value, isNegated: operatorText == '!~');
+      return _parseTextSearchClause(textSearchMatch);
     }
 
     final inMatch = RegExp(
@@ -162,22 +139,7 @@ class _JqlParser {
       caseSensitive: false,
     ).firstMatch(clause);
     if (inMatch != null) {
-      final field = _resolveField(inMatch.group(1)!);
-      if (field == _SupportedField.text) {
-        throw JqlSearchException(
-          'Field "${inMatch.group(1)}" does not support IN.',
-        );
-      }
-      final isNegated = inMatch.group(2) != null;
-      final rawValues = inMatch.group(3)!;
-      final values = _splitByCommaOutsideQuotes(rawValues)
-          .map((value) => _unquote(value.trim()))
-          .where((value) => value.isNotEmpty)
-          .toList();
-      if (values.isEmpty) {
-        throw JqlSearchException('Clause "$clause" is missing values.');
-      }
-      return _InJqlClause(field: field, values: values, isNegated: isNegated);
+      return _parseInClause(inMatch);
     }
 
     final equalityMatch = RegExp(
@@ -185,45 +147,110 @@ class _JqlParser {
       caseSensitive: false,
     ).firstMatch(clause);
     if (equalityMatch != null) {
-      final field = _resolveField(equalityMatch.group(1)!);
-      if (field == _SupportedField.text) {
-        throw JqlSearchException(
-          'Field "${equalityMatch.group(1)}" does not support ${equalityMatch.group(2)}.',
-        );
-      }
-      final rawValue = equalityMatch.group(3)!.trim();
-      if (field == _SupportedField.project && !_isQuoted(rawValue)) {
-        final parts = rawValue.split(RegExp(r'\s+'));
-        if (parts.length > 1) {
-          final trailingValue = parts.skip(1).join(' ');
-          return _CompoundJqlClause([
-            _ComparisonJqlClause(
-              field: field,
-              isNegated: equalityMatch.group(2) == '!=',
-              value: parts.first,
-            ),
-            if (_looksLikeIssueKey(trailingValue))
-              _ComparisonJqlClause(
-                field: _SupportedField.key,
-                isNegated: false,
-                value: trailingValue,
-              )
-            else
-              _TextSearchClause(trailingValue),
-          ]);
-        }
-      }
-      final value = _unquote(rawValue);
-      if (value.isEmpty) {
-        throw JqlSearchException('Clause "$clause" is missing a value.');
-      }
-      return _ComparisonJqlClause(
-        field: field,
-        isNegated: equalityMatch.group(2) == '!=',
-        value: value,
-      );
+      return _parseEqualityClause(equalityMatch);
     }
 
+    return _parseFreeTextClause(clause);
+  }
+
+  _JqlClause _parseEmptyClause(RegExpMatch match) {
+    final field = _resolveField(match.group(1)!);
+    final operatorText = match.group(2)!.toUpperCase();
+    if (field != _SupportedField.assignee &&
+        field != _SupportedField.parent &&
+        field != _SupportedField.epic) {
+      throw JqlSearchException(
+        'Field "${match.group(1)}" does not support $operatorText.',
+      );
+    }
+    return _EmptyJqlClause(
+      field: field,
+      expectsEmpty: operatorText == 'IS EMPTY',
+    );
+  }
+
+  _JqlClause _parseTextSearchClause(RegExpMatch match) {
+    final field = _resolveField(match.group(1)!);
+    final operatorText = match.group(2)!;
+    if (field != _SupportedField.text) {
+      throw JqlSearchException(
+        'Field "${match.group(1)}" does not support $operatorText.',
+      );
+    }
+    final value = _unquote(match.group(3)!.trim());
+    if (value.isEmpty) {
+      throw JqlSearchException('Clause "${match.input}" is missing a value.');
+    }
+    return _TextSearchClause(value, isNegated: operatorText == '!~');
+  }
+
+  _JqlClause _parseInClause(RegExpMatch match) {
+    final field = _resolveField(match.group(1)!);
+    if (field == _SupportedField.text) {
+      throw JqlSearchException(
+        'Field "${match.group(1)}" does not support IN.',
+      );
+    }
+    final isNegated = match.group(2) != null;
+    final values = _splitByCommaOutsideQuotes(match.group(3)!)
+        .map((value) => _unquote(value.trim()))
+        .where((value) => value.isNotEmpty)
+        .toList();
+    if (values.isEmpty) {
+      throw JqlSearchException('Clause "${match.input}" is missing values.');
+    }
+    return _InJqlClause(field: field, values: values, isNegated: isNegated);
+  }
+
+  _JqlClause _parseEqualityClause(RegExpMatch match) {
+    final field = _resolveField(match.group(1)!);
+    if (field == _SupportedField.text) {
+      throw JqlSearchException(
+        'Field "${match.group(1)}" does not support ${match.group(2)}.',
+      );
+    }
+    final rawValue = match.group(3)!.trim();
+    if (field == _SupportedField.project && !_isQuoted(rawValue)) {
+      final compound = _compoundProjectClause(match, rawValue);
+      if (compound != null) {
+        return compound;
+      }
+    }
+    final value = _unquote(rawValue);
+    if (value.isEmpty) {
+      throw JqlSearchException('Clause "${match.input}" is missing a value.');
+    }
+    return _ComparisonJqlClause(
+      field: field,
+      isNegated: match.group(2) == '!=',
+      value: value,
+    );
+  }
+
+  _JqlClause? _compoundProjectClause(RegExpMatch match, String rawValue) {
+    final parts = rawValue.split(RegExp(r'\s+'));
+    if (parts.length <= 1) {
+      return null;
+    }
+    final trailingValue = parts.skip(1).join(' ');
+    return _CompoundJqlClause([
+      _ComparisonJqlClause(
+        field: _SupportedField.project,
+        isNegated: match.group(2) == '!=',
+        value: parts.first,
+      ),
+      if (_looksLikeIssueKey(trailingValue))
+        _ComparisonJqlClause(
+          field: _SupportedField.key,
+          isNegated: false,
+          value: trailingValue,
+        )
+      else
+        _TextSearchClause(trailingValue),
+    ]);
+  }
+
+  _JqlClause _parseFreeTextClause(String clause) {
     if (clause.contains('=') || clause.contains('!') || clause.contains('~')) {
       throw JqlSearchException('Unsupported JQL clause "$clause".');
     }
@@ -506,14 +533,12 @@ abstract class _JqlClause {
   }
 
   bool _matchesArchived(TrackStateIssue issue, String candidateValue) {
-    if (candidateValue == 'true' ||
-        candidateValue == 'yes' ||
-        candidateValue == 'archived') {
+    const archivedValues = {'true', 'yes', 'archived'};
+    const activeValues = {'false', 'no', 'active'};
+    if (archivedValues.contains(candidateValue)) {
       return issue.isArchived;
     }
-    if (candidateValue == 'false' ||
-        candidateValue == 'no' ||
-        candidateValue == 'active') {
+    if (activeValues.contains(candidateValue)) {
       return !issue.isArchived;
     }
     return false;

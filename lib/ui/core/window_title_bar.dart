@@ -12,23 +12,32 @@ class WindowTitleBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.ts;
-    final mac = isMacOS;
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onPanStart: (_) => windowManager.startDragging(),
-      onDoubleTap: () async {
-        if (mac) return;
-        if (await windowManager.isMaximized()) {
-          await windowManager.unmaximize();
-        } else {
-          await windowManager.maximize();
-        }
-      },
+      onDoubleTap: _toggleMaximize,
       child: ClipRRect(
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-          child: Container(
+          child: _barSurface(context),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _toggleMaximize() async {
+    if (isMacOS) return;
+    if (await windowManager.isMaximized()) {
+      await windowManager.unmaximize();
+    } else {
+      await windowManager.maximize();
+    }
+  }
+
+  Widget _barSurface(BuildContext context) {
+    final colors = context.ts;
+    final mac = isMacOS;
+    return Container(
             height: 44,
             decoration: BoxDecoration(
               gradient: LinearGradient(
@@ -74,9 +83,6 @@ class WindowTitleBar extends StatelessWidget {
                   const SizedBox(width: 12),
               ],
             ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -119,6 +125,14 @@ class _WindowControlsState extends State<_WindowControls> with WindowListener {
   @override
   void onWindowUnmaximize() => setState(() => _isMaximized = false);
 
+  Future<void> _toggleMaximize() async {
+    if (await windowManager.isMaximized()) {
+      await windowManager.unmaximize();
+    } else {
+      await windowManager.maximize();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = context.ts;
@@ -139,13 +153,7 @@ class _WindowControlsState extends State<_WindowControls> with WindowListener {
         ),
         _WindowControlButton(
           label: _isMaximized ? 'Restore' : 'Maximize',
-          onTap: () async {
-            if (await windowManager.isMaximized()) {
-              await windowManager.unmaximize();
-            } else {
-              await windowManager.maximize();
-            }
-          },
+          onTap: _toggleMaximize,
           child: Text(
             _isMaximized ? '❐' : '□',
             style: TextStyle(
@@ -213,11 +221,7 @@ class _WindowControlButtonState extends State<_WindowControlButton> {
               width: 46,
               height: 32,
               decoration: BoxDecoration(
-                color: widget.isClose && _hovered
-                    ? colors.error
-                    : _hovered
-                        ? colors.surfaceAlt.withAlpha(153)
-                        : Colors.transparent,
+                color: _backgroundColor(colors),
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Center(child: widget.child),
@@ -226,5 +230,13 @@ class _WindowControlButtonState extends State<_WindowControlButton> {
         ),
       ),
     );
+  }
+
+  bool get _isCloseHovered => widget.isClose && _hovered;
+
+  Color _backgroundColor(TrackStateColors colors) {
+    if (_isCloseHovered) return colors.error;
+    if (_hovered) return colors.surfaceAlt.withAlpha(153);
+    return Colors.transparent;
   }
 }

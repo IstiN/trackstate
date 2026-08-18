@@ -1658,143 +1658,8 @@ class _WorkspaceSwitcherTriggerButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colors = context.ts;
-    final theme = Theme.of(context);
     final enabled = onPressed != null;
-    final onPrimary = theme.colorScheme.onPrimary;
-    final borderRadius = BorderRadius.circular(8);
-    final nameStyle = compact
-        ? theme.textTheme.labelLarge?.copyWith(
-            color: onPrimary,
-            fontWeight: FontWeight.w700,
-            height: 1.1,
-          )
-        : theme.textTheme.labelMedium?.copyWith(
-            color: onPrimary,
-            fontWeight: FontWeight.w600,
-            height: 1,
-          );
-    final detailStyle = theme.textTheme.labelSmall?.copyWith(
-      color: onPrimary.withValues(alpha: 0.92),
-      fontWeight: FontWeight.w500,
-      height: 1,
-    );
-
-    final triggerButton = FilledButton(
-      focusNode: focusNode,
-      onPressed: onPressed,
-      style: ButtonStyle(
-        animationDuration: Duration.zero,
-        backgroundColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.disabled)) {
-            return colors.primary.withValues(alpha: 0.5);
-          }
-          return colors.primary;
-        }),
-        foregroundColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.disabled)) {
-            return onPrimary.withValues(alpha: 0.72);
-          }
-          return onPrimary;
-        }),
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        visualDensity: VisualDensity.compact,
-        minimumSize: WidgetStatePropertyAll(
-          Size(0, compact ? 44 : _desktopTopBarControlHeight),
-        ),
-        maximumSize: WidgetStatePropertyAll(
-          Size(double.infinity, compact ? 44 : _desktopTopBarControlHeight),
-        ),
-        padding: WidgetStatePropertyAll(
-          EdgeInsets.symmetric(
-            horizontal: compact ? 10 : 12,
-            vertical: compact ? 8 : 6,
-          ),
-        ),
-        overlayColor: const WidgetStatePropertyAll(Colors.transparent),
-        shape: WidgetStatePropertyAll(
-          RoundedRectangleBorder(borderRadius: borderRadius),
-        ),
-        side: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.focused)) {
-            return BorderSide(color: onPrimary, width: 3);
-          }
-          return BorderSide(color: colors.primary);
-        }),
-      ),
-      child: Row(
-        mainAxisSize: compact ? MainAxisSize.max : MainAxisSize.min,
-        children: [
-          TrackStateIcon(
-            summary.icon,
-            color: onPrimary,
-            size: compact ? 18 : desktopTopBarIconSize,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: compact
-                ? Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        summary.displayName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: nameStyle,
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        summary.detailLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: detailStyle,
-                      ),
-                    ],
-                  )
-                : Text(
-                    summary.textLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: nameStyle,
-                  ),
-          ),
-        ],
-      ),
-    );
-
-    final constrainedButton = ConstrainedBox(
-      constraints: BoxConstraints(
-        minHeight: compact ? 44 : _desktopTopBarControlHeight,
-        maxWidth: compact ? double.infinity : (condensed ? 240 : 320),
-      ),
-      child: triggerButton,
-    );
-    final visualButton = focusNode == null
-        ? constrainedButton
-        : AnimatedBuilder(
-            animation: focusNode!,
-            child: constrainedButton,
-            builder: (context, child) {
-              final focused = focusNode!.hasFocus;
-              return DecoratedBox(
-                key: const ValueKey('workspace-switcher-trigger-focus-ring'),
-                decoration: BoxDecoration(
-                  borderRadius: borderRadius,
-                  boxShadow: focused
-                      ? [
-                          BoxShadow(
-                            color: onPrimary.withValues(alpha: 0.88),
-                            spreadRadius: 2,
-                          ),
-                          BoxShadow(color: colors.primary, spreadRadius: 5),
-                        ]
-                      : const [],
-                ),
-                child: child,
-              );
-            },
-          );
+    final visualButton = _constrainedButton(context);
     final controlsId = controlsNodes == null || controlsNodes!.isEmpty
         ? null
         : controlsNodes!.first;
@@ -1835,6 +1700,182 @@ class _WorkspaceSwitcherTriggerButton extends StatelessWidget {
         onTap: enabled ? onPressed : null,
         child: ExcludeSemantics(child: visualButton),
       ),
+    );
+  }
+
+  Widget _constrainedButton(BuildContext context) {
+    final theme = Theme.of(context);
+    final onPrimary = theme.colorScheme.onPrimary;
+    final triggerButton = FilledButton(
+      focusNode: focusNode,
+      onPressed: onPressed,
+      style: _buttonStyle(context.ts, onPrimary),
+      child: _buttonContent(theme, onPrimary),
+    );
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        minHeight: compact ? 44 : _desktopTopBarControlHeight,
+        maxWidth: compact ? double.infinity : (condensed ? 240 : 320),
+      ),
+      child: _focusAwareButton(context, triggerButton),
+    );
+  }
+
+  Widget _focusAwareButton(BuildContext context, Widget child) {
+    if (focusNode == null) {
+      return child;
+    }
+    final colors = context.ts;
+    final onPrimary = Theme.of(context).colorScheme.onPrimary;
+    return AnimatedBuilder(
+      animation: focusNode!,
+      child: child,
+      builder: (context, child) {
+        final focused = focusNode!.hasFocus;
+        return DecoratedBox(
+          key: const ValueKey('workspace-switcher-trigger-focus-ring'),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            boxShadow: focused
+                ? [
+                    BoxShadow(
+                      color: onPrimary.withValues(alpha: 0.88),
+                      spreadRadius: 2,
+                    ),
+                    BoxShadow(color: colors.primary, spreadRadius: 5),
+                  ]
+                : const [],
+          ),
+          child: child,
+        );
+      },
+    );
+  }
+
+  ButtonStyle _buttonStyle(TrackStateColors colors, Color onPrimary) {
+    return ButtonStyle(
+      animationDuration: Duration.zero,
+      backgroundColor: WidgetStateProperty.resolveWith(
+        (states) => _resolveBackgroundColor(states, colors),
+      ),
+      foregroundColor: WidgetStateProperty.resolveWith(
+        (states) => _resolveForegroundColor(states, onPrimary),
+      ),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity: VisualDensity.compact,
+      minimumSize: WidgetStatePropertyAll(
+        Size(0, compact ? 44 : _desktopTopBarControlHeight),
+      ),
+      maximumSize: WidgetStatePropertyAll(
+        Size(double.infinity, compact ? 44 : _desktopTopBarControlHeight),
+      ),
+      padding: WidgetStatePropertyAll(
+        EdgeInsets.symmetric(
+          horizontal: compact ? 10 : 12,
+          vertical: compact ? 8 : 6,
+        ),
+      ),
+      overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+      shape: WidgetStatePropertyAll(
+        RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+      ),
+      side: WidgetStateProperty.resolveWith(
+        (states) => _resolveSide(states, colors, onPrimary),
+      ),
+    );
+  }
+
+  Color _resolveBackgroundColor(Set<WidgetState> states, TrackStateColors colors) {
+    if (states.contains(WidgetState.disabled)) {
+      return colors.primary.withValues(alpha: 0.5);
+    }
+    return colors.primary;
+  }
+
+  Color _resolveForegroundColor(Set<WidgetState> states, Color onPrimary) {
+    if (states.contains(WidgetState.disabled)) {
+      return onPrimary.withValues(alpha: 0.72);
+    }
+    return onPrimary;
+  }
+
+  BorderSide _resolveSide(
+    Set<WidgetState> states,
+    TrackStateColors colors,
+    Color onPrimary,
+  ) {
+    if (states.contains(WidgetState.focused)) {
+      return BorderSide(color: onPrimary, width: 3);
+    }
+    return BorderSide(color: colors.primary);
+  }
+
+  Widget _buttonContent(ThemeData theme, Color onPrimary) {
+    final nameStyle = _nameStyle(theme, onPrimary);
+    return Row(
+      mainAxisSize: compact ? MainAxisSize.max : MainAxisSize.min,
+      children: [
+        TrackStateIcon(
+          summary.icon,
+          color: onPrimary,
+          size: compact ? 18 : desktopTopBarIconSize,
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: compact
+              ? _compactLabels(nameStyle, _detailStyle(theme, onPrimary))
+              : Text(
+                  summary.textLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: nameStyle,
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _compactLabels(TextStyle? nameStyle, TextStyle? detailStyle) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          summary.displayName,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: nameStyle,
+        ),
+        const SizedBox(height: 2),
+        Text(
+          summary.detailLabel,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: detailStyle,
+        ),
+      ],
+    );
+  }
+
+  TextStyle? _nameStyle(ThemeData theme, Color onPrimary) {
+    return compact
+        ? theme.textTheme.labelLarge?.copyWith(
+            color: onPrimary,
+            fontWeight: FontWeight.w700,
+            height: 1.1,
+          )
+        : theme.textTheme.labelMedium?.copyWith(
+            color: onPrimary,
+            fontWeight: FontWeight.w600,
+            height: 1,
+          );
+  }
+
+  TextStyle? _detailStyle(ThemeData theme, Color onPrimary) {
+    return theme.textTheme.labelSmall?.copyWith(
+      color: onPrimary.withValues(alpha: 0.92),
+      fontWeight: FontWeight.w500,
+      height: 1,
     );
   }
 }

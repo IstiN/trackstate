@@ -71,55 +71,7 @@ class _TrackerHome extends StatelessWidget {
     final l10n = AppLocalizations.of(context)!;
     final colors = context.ts;
     if (viewModel.snapshot == null) {
-      if (viewModel.startupRecovery != null) {
-        return _withWindowTitleBar(
-          Scaffold(
-            backgroundColor: colors.page,
-            body: SafeArea(
-              child: StartupRecoveryView(
-                viewModel: viewModel,
-                onRetryStartupRecovery: onRetryStartupRecovery,
-                secondaryActionLabel: viewModel.supportsGitHubAuth
-                    ? l10n.connectGitHub
-                    : null,
-                onSecondaryAction: viewModel.supportsGitHubAuth
-                    ? () => _showRepositoryAccessDialog(context, viewModel)
-                    : null,
-              ),
-            ),
-          ),
-        );
-      }
-      if (viewModel.isLoading) {
-        return _withWindowTitleBar(
-          Scaffold(
-            body: Center(
-              child: Semantics(
-                label: l10n.appTitle,
-                child: CircularProgressIndicator(color: colors.primary),
-              ),
-            ),
-          ),
-        );
-      }
-      return _withWindowTitleBar(
-        Scaffold(
-          backgroundColor: colors.page,
-          body: SafeArea(
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 720),
-                child: MessageBanner(
-                  message: viewModel.message,
-                  onDismiss: viewModel.message == null
-                      ? null
-                      : viewModel.dismissMessage,
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
+      return _buildSnapshotPlaceholder(context, l10n, colors);
     }
 
     if (viewModel.isStartupGuardBlockingInteractiveShell) {
@@ -265,6 +217,81 @@ class _TrackerHome extends StatelessWidget {
     );
   }
 
+  Widget _buildSnapshotPlaceholder(
+    BuildContext context,
+    AppLocalizations l10n,
+    TrackStateColors colors,
+  ) {
+    if (viewModel.startupRecovery != null) {
+      return _buildStartupRecoveryPlaceholder(context, l10n, colors);
+    }
+    if (viewModel.isLoading) {
+      return _buildLoadingPlaceholder(l10n, colors);
+    }
+    return _buildMessageBannerPlaceholder(l10n, colors);
+  }
+
+  Widget _buildStartupRecoveryPlaceholder(
+    BuildContext context,
+    AppLocalizations l10n,
+    TrackStateColors colors,
+  ) {
+    return _withWindowTitleBar(
+      Scaffold(
+        backgroundColor: colors.page,
+        body: SafeArea(
+          child: StartupRecoveryView(
+            viewModel: viewModel,
+            onRetryStartupRecovery: onRetryStartupRecovery,
+            secondaryActionLabel: viewModel.supportsGitHubAuth
+                ? l10n.connectGitHub
+                : null,
+            onSecondaryAction: viewModel.supportsGitHubAuth
+                ? () => _showRepositoryAccessDialog(context, viewModel)
+                : null,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLoadingPlaceholder(AppLocalizations l10n, TrackStateColors colors) {
+    return _withWindowTitleBar(
+      Scaffold(
+        body: Center(
+          child: Semantics(
+            label: l10n.appTitle,
+            child: CircularProgressIndicator(color: colors.primary),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMessageBannerPlaceholder(
+    AppLocalizations l10n,
+    TrackStateColors colors,
+  ) {
+    return _withWindowTitleBar(
+      Scaffold(
+        backgroundColor: colors.page,
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: MessageBanner(
+                message: viewModel.message,
+                onDismiss: viewModel.message == null
+                    ? null
+                    : viewModel.dismissMessage,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _withWindowTitleBar(Widget child) {
     if (kIsWeb || !isDesktop) return child;
     // window_manager is a platform plugin that is unavailable in headless
@@ -366,6 +393,26 @@ enum _WorkspaceOnboardingTarget { local, hosted }
 
 enum _LocalWorkspaceOnboardingIntent { openExisting, initialize }
 
+String? _localWorkspaceMissingFieldError(
+  AppLocalizations l10n, {
+  required String workspaceName,
+  required String writeBranch,
+}) {
+  if (workspaceName.isEmpty) {
+    return l10n.localWorkspaceOnboardingWorkspaceNameRequired;
+  }
+  if (writeBranch.isEmpty) {
+    return l10n.localWorkspaceOnboardingWriteBranchRequired;
+  }
+  return null;
+}
+
+bool _localWorkspaceBranchMismatch(String? detectedBranch, String writeBranch) {
+  return detectedBranch != null &&
+      detectedBranch.isNotEmpty &&
+      detectedBranch != writeBranch;
+}
+
 class _LocalWorkspaceOnboardingScreen extends StatefulWidget {
   const _LocalWorkspaceOnboardingScreen({
     required this.directoryPicker,
@@ -411,137 +458,219 @@ class _LocalWorkspaceOnboardingScreenState
       _errorText = null;
       _intent = intent;
     });
+    await _runFolderPick(l10n, intent);
+  }
 
+  Future<void> _runFolderPick(
+    AppLocalizations l10n,
+    _LocalWorkspaceOnboardingIntent intent,
+  ) async {
     try {
-      final selectedPath = await widget.directoryPicker(
-        confirmButtonText: switch (intent) {
-          _LocalWorkspaceOnboardingIntent.openExisting =>
-            l10n.localWorkspaceOnboardingFolderBrowseOpen,
-          _LocalWorkspaceOnboardingIntent.initialize =>
-            l10n.localWorkspaceOnboardingFolderBrowseInitialize,
-        },
-      );
-      if (!mounted || selectedPath == null || selectedPath.trim().isEmpty) {
-        return;
-      }
-      final inspection = await widget.onboardingService.inspectFolder(
-        selectedPath,
-      );
-      if (!mounted) {
-        return;
-      }
-      _workspaceNameController.text = inspection.suggestedWorkspaceName;
-      _writeBranchController.text = inspection.suggestedWriteBranch;
-      setState(() {
-        _inspection = inspection;
-      });
+      await _inspectPickedFolder(l10n, intent);
     } on Object catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _errorText = '$error';
-      });
+      _recordError(error);
     } finally {
-      if (mounted) {
-        setState(() {
-          _isPickingFolder = false;
-        });
-      }
+      _stopPickingFolder();
+    }
+  }
+
+  Future<void> _inspectPickedFolder(
+    AppLocalizations l10n,
+    _LocalWorkspaceOnboardingIntent intent,
+  ) async {
+    final selectedPath = await widget.directoryPicker(
+      confirmButtonText: switch (intent) {
+        _LocalWorkspaceOnboardingIntent.openExisting =>
+          l10n.localWorkspaceOnboardingFolderBrowseOpen,
+        _LocalWorkspaceOnboardingIntent.initialize =>
+          l10n.localWorkspaceOnboardingFolderBrowseInitialize,
+      },
+    );
+    if (!mounted || !_isPickedPathUsable(selectedPath)) {
+      return;
+    }
+    await _inspectSelectedFolder(selectedPath!);
+  }
+
+  bool _isPickedPathUsable(String? path) =>
+      path != null && path.trim().isNotEmpty;
+
+  Future<void> _inspectSelectedFolder(String selectedPath) async {
+    final inspection = await widget.onboardingService.inspectFolder(
+      selectedPath,
+    );
+    if (!mounted) {
+      return;
+    }
+    _workspaceNameController.text = inspection.suggestedWorkspaceName;
+    _writeBranchController.text = inspection.suggestedWriteBranch;
+    setState(() {
+      _inspection = inspection;
+    });
+  }
+
+  void _recordError(Object error) {
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _errorText = '$error';
+    });
+  }
+
+  void _stopPickingFolder() {
+    if (mounted) {
+      setState(() {
+        _isPickingFolder = false;
+      });
     }
   }
 
   Future<void> _submit() async {
-    final l10n = AppLocalizations.of(context)!;
     final inspection = _inspection;
     final intent = _intent;
-    if (_isSubmitting || inspection == null || intent == null) {
+    if (!_isSubmitReady(inspection, intent)) {
       return;
     }
+    await _submitInspection(inspection!, intent!);
+  }
+
+  bool _isSubmitReady(
+    LocalWorkspaceInspection? inspection,
+    _LocalWorkspaceOnboardingIntent? intent,
+  ) {
+    return !_isSubmitting && inspection != null && intent != null;
+  }
+
+  Future<void> _submitInspection(
+    LocalWorkspaceInspection inspection,
+    _LocalWorkspaceOnboardingIntent intent,
+  ) async {
+    final l10n = AppLocalizations.of(context)!;
     final workspaceName = _workspaceNameController.text.trim();
     final writeBranch = _writeBranchController.text.trim();
-    if (workspaceName.isEmpty) {
+    final validationError = _localWorkspaceValidationError(
+      l10n,
+      inspection: inspection,
+      workspaceName: workspaceName,
+      writeBranch: writeBranch,
+    );
+    if (validationError != null) {
       setState(() {
-        _errorText = l10n.localWorkspaceOnboardingWorkspaceNameRequired;
+        _errorText = validationError;
       });
       return;
     }
-    if (writeBranch.isEmpty) {
-      setState(() {
-        _errorText = l10n.localWorkspaceOnboardingWriteBranchRequired;
-      });
-      return;
+    await _applyOnboarding(inspection, intent, workspaceName, writeBranch);
+  }
+
+  String? _localWorkspaceValidationError(
+    AppLocalizations l10n, {
+    required LocalWorkspaceInspection inspection,
+    required String workspaceName,
+    required String writeBranch,
+  }) {
+    return _localWorkspaceMissingFieldError(
+          l10n,
+          workspaceName: workspaceName,
+          writeBranch: writeBranch,
+        ) ??
+        _localWorkspaceBranchMismatchError(l10n, inspection, writeBranch);
+  }
+
+  String? _localWorkspaceBranchMismatchError(
+    AppLocalizations l10n,
+    LocalWorkspaceInspection inspection,
+    String writeBranch,
+  ) {
+    if (!inspection.hasGitRepository) {
+      return null;
     }
     final detectedBranch = inspection.detectedWriteBranch?.trim();
-    if (inspection.hasGitRepository &&
-        detectedBranch != null &&
-        detectedBranch.isNotEmpty &&
-        detectedBranch != writeBranch) {
-      setState(() {
-        _errorText = l10n.localWorkspaceOnboardingCurrentBranchMismatch(
-          detectedBranch,
-        );
-      });
-      return;
+    if (!_localWorkspaceBranchMismatch(detectedBranch, writeBranch)) {
+      return null;
     }
+    return l10n.localWorkspaceOnboardingCurrentBranchMismatch(detectedBranch!);
+  }
 
+  Future<void> _applyOnboarding(
+    LocalWorkspaceInspection inspection,
+    _LocalWorkspaceOnboardingIntent intent,
+    String workspaceName,
+    String writeBranch,
+  ) async {
     setState(() {
       _isSubmitting = true;
       _errorText = null;
     });
-
     try {
-      switch ((intent, inspection.state)) {
-        case (
-          _LocalWorkspaceOnboardingIntent.openExisting,
-          LocalWorkspaceInspectionState.readyToOpen,
-        ):
-          await widget.onComplete(
-            repositoryPath: inspection.folderPath,
-            displayName: workspaceName,
-            defaultBranch: writeBranch,
-            writeBranch: writeBranch,
-          );
-        case (
-          _LocalWorkspaceOnboardingIntent.initialize,
-          LocalWorkspaceInspectionState.readyToOpen,
-        ):
-          await widget.onComplete(
-            repositoryPath: inspection.folderPath,
-            displayName: workspaceName,
-            defaultBranch: writeBranch,
-            writeBranch: writeBranch,
-          );
-        case (_, LocalWorkspaceInspectionState.readyToInitialize):
-          final initialized = await widget.onboardingService.initializeFolder(
-            inspection: inspection,
-            workspaceName: workspaceName,
-            writeBranch: writeBranch,
-          );
-          await widget.onComplete(
-            repositoryPath: initialized.folderPath,
-            displayName: initialized.displayName,
-            defaultBranch: initialized.defaultBranch,
-            writeBranch: initialized.writeBranch,
-          );
-        case (_, LocalWorkspaceInspectionState.blocked):
-          setState(() {
-            _errorText = inspection.message;
-          });
-      }
+      await _runOnboardingIntent(inspection, intent, workspaceName, writeBranch);
     } on Object catch (error) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _errorText = '$error';
-      });
+      _recordError(error);
     } finally {
-      if (mounted) {
-        setState(() {
-          _isSubmitting = false;
-        });
-      }
+      _stopSubmitting();
+    }
+  }
+
+  Future<void> _runOnboardingIntent(
+    LocalWorkspaceInspection inspection,
+    _LocalWorkspaceOnboardingIntent intent,
+    String workspaceName,
+    String writeBranch,
+  ) async {
+    if (inspection.state == LocalWorkspaceInspectionState.readyToOpen) {
+      await _completeWithFolder(
+        repositoryPath: inspection.folderPath,
+        displayName: workspaceName,
+        branch: writeBranch,
+      );
+      return;
+    }
+    if (inspection.state == LocalWorkspaceInspectionState.readyToInitialize) {
+      await _initializeAndComplete(inspection, workspaceName, writeBranch);
+      return;
+    }
+    setState(() {
+      _errorText = inspection.message;
+    });
+  }
+
+  Future<void> _completeWithFolder({
+    required String repositoryPath,
+    required String displayName,
+    required String branch,
+  }) async {
+    await widget.onComplete(
+      repositoryPath: repositoryPath,
+      displayName: displayName,
+      defaultBranch: branch,
+      writeBranch: branch,
+    );
+  }
+
+  Future<void> _initializeAndComplete(
+    LocalWorkspaceInspection inspection,
+    String workspaceName,
+    String writeBranch,
+  ) async {
+    final initialized = await widget.onboardingService.initializeFolder(
+      inspection: inspection,
+      workspaceName: workspaceName,
+      writeBranch: writeBranch,
+    );
+    await widget.onComplete(
+      repositoryPath: initialized.folderPath,
+      displayName: initialized.displayName,
+      defaultBranch: initialized.defaultBranch,
+      writeBranch: initialized.writeBranch,
+    );
+  }
+
+  void _stopSubmitting() {
+    if (mounted) {
+      setState(() {
+        _isSubmitting = false;
+      });
     }
   }
 
@@ -605,202 +734,27 @@ class _LocalWorkspaceOnboardingScreenState
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: PrimaryButton(
-                                buttonKey: const ValueKey(
-                                  'local-workspace-onboarding-open-existing',
-                                ),
-                                label:
-                                    l10n.localWorkspaceOnboardingOpenExisting,
-                                icon: TrackStateIconGlyph.folder,
-                                onPressed: _isSubmitting
-                                    ? null
-                                    : () => unawaited(
-                                        _chooseFolder(
-                                          _LocalWorkspaceOnboardingIntent
-                                              .openExisting,
-                                        ),
-                                      ),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: SecondaryButton(
-                                buttonKey: const ValueKey(
-                                  'local-workspace-onboarding-initialize-folder',
-                                ),
-                                label: l10n
-                                    .localWorkspaceOnboardingInitializeFolder,
-                                icon: TrackStateIconGlyph.plus,
-                                onPressed: _isSubmitting
-                                    ? null
-                                    : () => unawaited(
-                                        _chooseFolder(
-                                          _LocalWorkspaceOnboardingIntent
-                                              .initialize,
-                                        ),
-                                      ),
-                              ),
-                            ),
-                          ],
-                        ),
+                        _buildFolderPickerButtons(l10n),
                         if (_isPickingFolder) ...[
                           const SizedBox(height: 16),
-                          Row(
-                            children: [
-                              SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: colors.primary,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Text(l10n.loading),
-                            ],
-                          ),
+                          _buildPickingRow(l10n, colors),
                         ],
                         if (inspection != null) ...[
                           const SizedBox(height: 20),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(16),
-                            decoration: BoxDecoration(
-                              color: colors.surface,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: colors.border),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (statusLabel != null) ...[
-                                  Text(
-                                    statusLabel,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelLarge
-                                        ?.copyWith(color: statusTone),
-                                  ),
-                                  const SizedBox(height: 4),
-                                ],
-                                Text(
-                                  inspection.message,
-                                  style: Theme.of(context).textTheme.bodyMedium,
-                                ),
-                                const SizedBox(height: 12),
-                                Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    TrackStateIcon(
-                                      TrackStateIconGlyph.folder,
-                                      color: colors.muted,
-                                      semanticLabel: 'folder',
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            l10n.localWorkspaceOnboardingFolderLabel,
-                                            style: Theme.of(
-                                              context,
-                                            ).textTheme.labelLarge,
-                                          ),
-                                          const SizedBox(height: 4),
-                                          SelectableText(inspection.folderPath),
-                                        ],
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    TextButton(
-                                      key: const ValueKey(
-                                        'local-workspace-onboarding-change-folder',
-                                      ),
-                                      onPressed: _isSubmitting
-                                          ? null
-                                          : () => unawaited(
-                                              _chooseFolder(
-                                                _intent ??
-                                                    _LocalWorkspaceOnboardingIntent
-                                                        .openExisting,
-                                              ),
-                                            ),
-                                      child: Text(
-                                        l10n.localWorkspaceOnboardingChangeFolder,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
+                          _buildInspectionCard(
+                            context: context,
+                            l10n: l10n,
+                            colors: colors,
+                            inspection: inspection,
+                            statusTone: statusTone,
+                            statusLabel: statusLabel,
                           ),
-                          if (inspection.state !=
-                                  LocalWorkspaceInspectionState.blocked ||
-                              _intent ==
-                                  _LocalWorkspaceOnboardingIntent
-                                      .initialize) ...[
-                            const SizedBox(height: 16),
-                            Semantics(
-                              header: true,
-                              focusable: true,
-                              readOnly: true,
-                              label: l10n.localWorkspaceOnboardingDetailsTitle,
-                              child: _SectionTitle(
-                                l10n.localWorkspaceOnboardingDetailsTitle,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            SettingsTextField(
-                              fieldKey: const ValueKey(
-                                'local-workspace-onboarding-name',
-                              ),
-                              label: l10n.localWorkspaceOnboardingWorkspaceName,
-                              controller: _workspaceNameController,
-                              helperText: l10n
-                                  .localWorkspaceOnboardingWorkspaceNameHelper,
-                            ),
-                            const SizedBox(height: 12),
-                            SettingsTextField(
-                              fieldKey: const ValueKey(
-                                'local-workspace-onboarding-write-branch',
-                              ),
-                              label: l10n.writeBranch,
-                              controller: _writeBranchController,
-                              helperText: l10n
-                                  .localWorkspaceOnboardingWriteBranchHelper,
-                            ),
-                            const SizedBox(height: 20),
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: FilledButton(
-                                key: const ValueKey(
-                                  'local-workspace-onboarding-submit',
-                                ),
-                                onPressed:
-                                    _isSubmitting ||
-                                        actionLabel == null ||
-                                        inspection.state ==
-                                            LocalWorkspaceInspectionState
-                                                .blocked
-                                    ? null
-                                    : _submit,
-                                child: Text(actionLabel ?? ''),
-                              ),
-                            ),
-                          ],
+                          if (_showsDetailsForm(inspection))
+                            _buildDetailsForm(l10n, inspection, actionLabel),
                         ],
                         if (_errorText != null) ...[
                           const SizedBox(height: 12),
-                          Text(
-                            _errorText!,
-                            style: Theme.of(context).textTheme.bodyMedium
-                                ?.copyWith(color: colors.error),
-                          ),
+                          _buildErrorText(context, colors),
                         ],
                       ],
                     ),
@@ -811,6 +765,215 @@ class _LocalWorkspaceOnboardingScreenState
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildFolderPickerButtons(AppLocalizations l10n) {
+    return Row(
+      children: [
+        Expanded(
+          child: PrimaryButton(
+            buttonKey: const ValueKey(
+              'local-workspace-onboarding-open-existing',
+            ),
+            label: l10n.localWorkspaceOnboardingOpenExisting,
+            icon: TrackStateIconGlyph.folder,
+            onPressed: _isSubmitting
+                ? null
+                : () => unawaited(
+                    _chooseFolder(_LocalWorkspaceOnboardingIntent.openExisting),
+                  ),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: SecondaryButton(
+            buttonKey: const ValueKey(
+              'local-workspace-onboarding-initialize-folder',
+            ),
+            label: l10n.localWorkspaceOnboardingInitializeFolder,
+            icon: TrackStateIconGlyph.plus,
+            onPressed: _isSubmitting
+                ? null
+                : () => unawaited(
+                    _chooseFolder(_LocalWorkspaceOnboardingIntent.initialize),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPickingRow(AppLocalizations l10n, TrackStateColors colors) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 16,
+          height: 16,
+          child: CircularProgressIndicator(
+            strokeWidth: 2,
+            color: colors.primary,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(l10n.loading),
+      ],
+    );
+  }
+
+  Widget _buildInspectionCard({
+    required BuildContext context,
+    required AppLocalizations l10n,
+    required TrackStateColors colors,
+    required LocalWorkspaceInspection inspection,
+    required Color statusTone,
+    required String? statusLabel,
+  }) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: colors.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (statusLabel != null) ...[
+            Text(
+              statusLabel,
+              style: Theme.of(
+                context,
+              ).textTheme.labelLarge?.copyWith(color: statusTone),
+            ),
+            const SizedBox(height: 4),
+          ],
+          Text(
+            inspection.message,
+            style: Theme.of(context).textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TrackStateIcon(
+                TrackStateIconGlyph.folder,
+                color: colors.muted,
+                semanticLabel: 'folder',
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      l10n.localWorkspaceOnboardingFolderLabel,
+                      style: Theme.of(context).textTheme.labelLarge,
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(inspection.folderPath),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                key: const ValueKey(
+                  'local-workspace-onboarding-change-folder',
+                ),
+                onPressed: _isSubmitting
+                    ? null
+                    : () => unawaited(
+                        _chooseFolder(
+                          _intent ?? _LocalWorkspaceOnboardingIntent.openExisting,
+                        ),
+                      ),
+                child: Text(
+                  l10n.localWorkspaceOnboardingChangeFolder,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  bool _showsDetailsForm(LocalWorkspaceInspection inspection) {
+    return inspection.state != LocalWorkspaceInspectionState.blocked ||
+        _intent == _LocalWorkspaceOnboardingIntent.initialize;
+  }
+
+  Widget _buildDetailsForm(
+    AppLocalizations l10n,
+    LocalWorkspaceInspection inspection,
+    String? actionLabel,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 16),
+        Semantics(
+          header: true,
+          focusable: true,
+          readOnly: true,
+          label: l10n.localWorkspaceOnboardingDetailsTitle,
+          child: _SectionTitle(
+            l10n.localWorkspaceOnboardingDetailsTitle,
+          ),
+        ),
+        const SizedBox(height: 8),
+        SettingsTextField(
+          fieldKey: const ValueKey(
+            'local-workspace-onboarding-name',
+          ),
+          label: l10n.localWorkspaceOnboardingWorkspaceName,
+          controller: _workspaceNameController,
+          helperText: l10n
+              .localWorkspaceOnboardingWorkspaceNameHelper,
+        ),
+        const SizedBox(height: 12),
+        SettingsTextField(
+          fieldKey: const ValueKey(
+            'local-workspace-onboarding-write-branch',
+          ),
+          label: l10n.writeBranch,
+          controller: _writeBranchController,
+          helperText: l10n
+              .localWorkspaceOnboardingWriteBranchHelper,
+        ),
+        const SizedBox(height: 20),
+        Align(
+          alignment: Alignment.centerRight,
+          child: FilledButton(
+            key: const ValueKey(
+              'local-workspace-onboarding-submit',
+            ),
+            onPressed:
+                _canSubmitInspection(actionLabel, inspection.state)
+                    ? _submit
+                    : null,
+            child: Text(actionLabel ?? ''),
+          ),
+        ),
+      ],
+    );
+  }
+
+  bool _canSubmitInspection(
+    String? actionLabel,
+    LocalWorkspaceInspectionState state,
+  ) {
+    return !_isSubmitting &&
+        actionLabel != null &&
+        state != LocalWorkspaceInspectionState.blocked;
+  }
+
+  Widget _buildErrorText(BuildContext context, TrackStateColors colors) {
+    return Text(
+      _errorText!,
+      style: Theme.of(context).textTheme.bodyMedium
+          ?.copyWith(color: colors.error),
     );
   }
 }
@@ -915,69 +1078,56 @@ class _LocalWorkspaceOnboardingPanelState
     }
     final workspaceName = _workspaceNameController.text.trim();
     final writeBranch = _writeBranchController.text.trim();
-    if (workspaceName.isEmpty) {
+    final validationError = _validationError(
+      l10n,
+      inspection: inspection,
+      workspaceName: workspaceName,
+      writeBranch: writeBranch,
+    );
+    if (validationError != null) {
       setState(() {
-        _errorText = l10n.localWorkspaceOnboardingWorkspaceNameRequired;
+        _errorText = validationError;
       });
       return;
     }
-    if (writeBranch.isEmpty) {
-      setState(() {
-        _errorText = l10n.localWorkspaceOnboardingWriteBranchRequired;
-      });
-      return;
+    await _applyOnboarding(inspection, intent, workspaceName, writeBranch);
+  }
+
+  String? _validationError(
+    AppLocalizations l10n, {
+    required LocalWorkspaceInspection inspection,
+    required String workspaceName,
+    required String writeBranch,
+  }) {
+    final missingFieldError = _localWorkspaceMissingFieldError(
+      l10n,
+      workspaceName: workspaceName,
+      writeBranch: writeBranch,
+    );
+    if (missingFieldError != null) {
+      return missingFieldError;
     }
     final detectedBranch = inspection.detectedWriteBranch?.trim();
-    if (inspection.hasGitRepository &&
-        detectedBranch != null &&
-        detectedBranch.isNotEmpty &&
-        detectedBranch != writeBranch) {
-      setState(() {
-        _errorText = l10n.localWorkspaceOnboardingCurrentBranchMismatch(
-          detectedBranch,
-        );
-      });
-      return;
-    }
+    final hasBranchMismatch =
+        inspection.hasGitRepository &&
+        _localWorkspaceBranchMismatch(detectedBranch, writeBranch);
+    return hasBranchMismatch
+        ? l10n.localWorkspaceOnboardingCurrentBranchMismatch(detectedBranch!)
+        : null;
+  }
 
+  Future<void> _applyOnboarding(
+    LocalWorkspaceInspection inspection,
+    _LocalWorkspaceOnboardingIntent intent,
+    String workspaceName,
+    String writeBranch,
+  ) async {
     setState(() {
       _isSubmitting = true;
       _errorText = null;
     });
-
     try {
-      switch ((intent, inspection.state)) {
-        case (
-          _LocalWorkspaceOnboardingIntent.openExisting,
-          LocalWorkspaceInspectionState.readyToOpen,
-        ):
-        case (
-          _LocalWorkspaceOnboardingIntent.initialize,
-          LocalWorkspaceInspectionState.readyToOpen,
-        ):
-          await widget.onComplete(
-            repositoryPath: inspection.folderPath,
-            displayName: workspaceName,
-            defaultBranch: writeBranch,
-            writeBranch: writeBranch,
-          );
-        case (_, LocalWorkspaceInspectionState.readyToInitialize):
-          final initialized = await widget.onboardingService.initializeFolder(
-            inspection: inspection,
-            workspaceName: workspaceName,
-            writeBranch: writeBranch,
-          );
-          await widget.onComplete(
-            repositoryPath: initialized.folderPath,
-            displayName: initialized.displayName,
-            defaultBranch: initialized.defaultBranch,
-            writeBranch: initialized.writeBranch,
-          );
-        case (_, LocalWorkspaceInspectionState.blocked):
-          setState(() {
-            _errorText = inspection.message;
-          });
-      }
+      await _runOnboardingIntent(inspection, intent, workspaceName, writeBranch);
     } on Object catch (error) {
       if (!mounted) {
         return;
@@ -991,6 +1141,46 @@ class _LocalWorkspaceOnboardingPanelState
           _isSubmitting = false;
         });
       }
+    }
+  }
+
+  Future<void> _runOnboardingIntent(
+    LocalWorkspaceInspection inspection,
+    _LocalWorkspaceOnboardingIntent intent,
+    String workspaceName,
+    String writeBranch,
+  ) async {
+    switch ((intent, inspection.state)) {
+      case (
+        _LocalWorkspaceOnboardingIntent.openExisting,
+        LocalWorkspaceInspectionState.readyToOpen,
+      ):
+      case (
+        _LocalWorkspaceOnboardingIntent.initialize,
+        LocalWorkspaceInspectionState.readyToOpen,
+      ):
+        await widget.onComplete(
+          repositoryPath: inspection.folderPath,
+          displayName: workspaceName,
+          defaultBranch: writeBranch,
+          writeBranch: writeBranch,
+        );
+      case (_, LocalWorkspaceInspectionState.readyToInitialize):
+        final initialized = await widget.onboardingService.initializeFolder(
+          inspection: inspection,
+          workspaceName: workspaceName,
+          writeBranch: writeBranch,
+        );
+        await widget.onComplete(
+          repositoryPath: initialized.folderPath,
+          displayName: initialized.displayName,
+          defaultBranch: initialized.defaultBranch,
+          writeBranch: initialized.writeBranch,
+        );
+      case (_, LocalWorkspaceInspectionState.blocked):
+        setState(() {
+          _errorText = inspection.message;
+        });
     }
   }
 

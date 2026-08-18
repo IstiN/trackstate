@@ -33,16 +33,48 @@ int? browserWorkspaceSwitcherTabHandoffIndex({
   final currentStop = focusStops[currentIndex];
   final inPanelIndices = _visuallyOrderedMatchingIndices(
     focusStops,
-    matches: (stop) =>
-        stop.isFocusable &&
-        stop.isWithinWorkspaceSwitcher &&
-        !stop.isWorkspaceSwitcherTrigger,
+    matches: _isInPanelControl,
   );
   if (inPanelIndices.isEmpty) {
     return null;
   }
 
-  final desiredIndex = switch (currentIndex) {
+  final desiredIndex = _desiredPanelIndex(
+    focusStops: focusStops,
+    inPanelIndices: inPanelIndices,
+    currentIndex: currentIndex,
+    backwards: backwards,
+  );
+  if (desiredIndex == null) {
+    return null;
+  }
+  if (_shouldTrustNativeDomOrder(
+    currentStop,
+    respectNativeDomOrder: respectNativeDomOrder,
+  )) {
+    final nativeIndex = _nextFocusableUniqueIndex(
+      focusStops,
+      currentIndex: currentIndex,
+      backwards: backwards,
+    );
+    if (_nativeDomOrderAlreadyTargets(
+          focusStops,
+          nativeIndex: nativeIndex,
+          desiredIndex: desiredIndex,
+        )) {
+      return null;
+    }
+  }
+  return desiredIndex;
+}
+
+int? _desiredPanelIndex({
+  required List<BrowserWorkspaceSwitcherTabStopSnapshot> focusStops,
+  required List<int> inPanelIndices,
+  required int currentIndex,
+  required bool backwards,
+}) {
+  return switch (currentIndex) {
     final index
         when focusStops[index].isFocusable &&
             focusStops[index].isWorkspaceSwitcherTrigger =>
@@ -56,29 +88,28 @@ int? browserWorkspaceSwitcherTabHandoffIndex({
       ),
     _ => null,
   };
-  if (desiredIndex == null) {
-    return null;
-  }
-  final shouldTrustNativeDomOrder =
-      respectNativeDomOrder &&
+}
+
+bool _shouldTrustNativeDomOrder(
+  BrowserWorkspaceSwitcherTabStopSnapshot currentStop, {
+  required bool respectNativeDomOrder,
+}) {
+  return respectNativeDomOrder &&
       !currentStop.isWithinWorkspaceRow &&
       !currentStop.isWorkspaceSwitcherTrigger;
-  if (shouldTrustNativeDomOrder) {
-    final nativeIndex = _nextFocusableUniqueIndex(
-      focusStops,
-      currentIndex: currentIndex,
-      backwards: backwards,
-    );
-    if (nativeIndex == desiredIndex ||
-        (nativeIndex != null &&
-            _sharesLogicalFocusTarget(
-              focusStops[nativeIndex],
-              focusStops[desiredIndex],
-            ))) {
-      return null;
-    }
-  }
-  return desiredIndex;
+}
+
+bool _nativeDomOrderAlreadyTargets(
+  List<BrowserWorkspaceSwitcherTabStopSnapshot> focusStops, {
+  required int? nativeIndex,
+  required int desiredIndex,
+}) {
+  return nativeIndex == desiredIndex ||
+      (nativeIndex != null &&
+          _sharesLogicalFocusTarget(
+            focusStops[nativeIndex],
+            focusStops[desiredIndex],
+          ));
 }
 
 bool _isInPanelControl(BrowserWorkspaceSwitcherTabStopSnapshot stop) {

@@ -326,87 +326,172 @@ class TrackStateCli {
     required String provider,
     required Map<String, Object?> data,
   }) {
-    final command = data['command'];
-    if (command == 'search') {
-      final issues = data['issues']! as List<Object?>;
-      final lines = <String>[
-        'Search results',
-        'Target: ${targetType.name} ($targetValue)',
-        'Provider: $provider',
-        'Auth source: ${data['authSource']}',
-        'JQL: ${data['jql']}',
-        'Page: startAt=${data['startAt']} maxResults=${data['maxResults']} total=${data['total']}',
-      ];
-      if (data['nextPageToken'] != null) {
-        lines.add(
-          'Next page: startAt=${data['nextStartAt']} token=${data['nextPageToken']}',
-        );
-      }
-      if (issues.isEmpty) {
-        lines.add('No issues matched.');
-      } else {
-        for (final item in issues.cast<Map<String, Object?>>()) {
-          lines.add('${item['key']}: ${item['summary']}');
-        }
-      }
-      return lines.join('\n');
-    }
-    if (command == 'attachment-upload') {
-      final attachment = data['attachment']! as Map<String, Object?>;
-      return [
-        'Attachment uploaded',
-        'Target: ${targetType.name} ($targetValue)',
-        'Provider: $provider',
-        'Auth source: ${data['authSource']}',
-        'Issue: ${data['issue']}',
-        'Attachment: ${attachment['name']} (${attachment['id']})',
-      ].join('\n');
-    }
-    if (command == 'attachment-download') {
-      final attachment = data['attachment']! as Map<String, Object?>;
-      return [
-        'Attachment downloaded',
-        'Target: ${targetType.name} ($targetValue)',
-        'Provider: $provider',
-        'Auth source: ${data['authSource']}',
-        'Issue: ${data['issue']}',
-        'Attachment: ${attachment['name']} (${attachment['id']})',
-        'Saved file: ${data['savedFile']}',
-      ].join('\n');
-    }
-    if (command.toString().startsWith('ticket-') ||
-        command.toString().startsWith('jira-')) {
-      final lines = <String>[
-        'Mutation applied',
-        'Target: ${targetType.name} ($targetValue)',
-        'Provider: $provider',
-        'Auth source: ${data['authSource']}',
-        'Command: $command',
-      ];
-      final issue = data['issue'];
-      if (issue is Map<String, Object?>) {
-        lines.add('Issue: ${issue['key']} ${issue['summary'] ?? ''}'.trim());
-      }
-      final deletedIssue = data['deletedIssue'];
-      if (deletedIssue is Map<String, Object?>) {
-        lines.add('Deleted issue: ${deletedIssue['key']}');
-      }
-      final comment = data['comment'];
-      if (comment is Map<String, Object?>) {
-        lines.add('Comment: ${comment['id']}');
-      }
-      final link = data['link'];
-      if (link is Map<String, Object?>) {
-        lines.add(
-          'Link: ${link['type']} ${link['direction']} ${link['target']}',
-        );
-      }
-      if (data['revision'] != null) {
-        lines.add('Revision: ${data['revision']}');
-      }
-      return lines.join('\n');
-    }
+    return switch (data['command']) {
+      'search' => _searchSuccessText(
+          targetType: targetType,
+          targetValue: targetValue,
+          provider: provider,
+          data: data,
+        ),
+      'attachment-upload' => _attachmentUploadedSuccessText(
+          targetType: targetType,
+          targetValue: targetValue,
+          provider: provider,
+          data: data,
+        ),
+      'attachment-download' => _attachmentDownloadedSuccessText(
+          targetType: targetType,
+          targetValue: targetValue,
+          provider: provider,
+          data: data,
+        ),
+      final command when _isMutationCommand(command) => _mutationSuccessText(
+          command: command,
+          targetType: targetType,
+          targetValue: targetValue,
+          provider: provider,
+          data: data,
+        ),
+      _ => _sessionSuccessText(
+          targetType: targetType,
+          targetValue: targetValue,
+          provider: provider,
+          data: data,
+        ),
+    };
+  }
 
+  bool _isMutationCommand(Object? command) =>
+      command.toString().startsWith('ticket-') ||
+      command.toString().startsWith('jira-');
+
+  String _searchSuccessText({
+    required TrackStateCliTargetType targetType,
+    required String targetValue,
+    required String provider,
+    required Map<String, Object?> data,
+  }) {
+    final issues = data['issues']! as List<Object?>;
+    final lines = <String>[
+      'Search results',
+      'Target: ${targetType.name} ($targetValue)',
+      'Provider: $provider',
+      'Auth source: ${data['authSource']}',
+      'JQL: ${data['jql']}',
+      'Page: startAt=${data['startAt']} maxResults=${data['maxResults']} total=${data['total']}',
+    ];
+    if (data['nextPageToken'] != null) {
+      lines.add(
+        'Next page: startAt=${data['nextStartAt']} token=${data['nextPageToken']}',
+      );
+    }
+    _appendSearchResultIssueLines(lines, issues);
+    return lines.join('\n');
+  }
+
+  void _appendSearchResultIssueLines(List<String> lines, List<Object?> issues) {
+    if (issues.isEmpty) {
+      lines.add('No issues matched.');
+      return;
+    }
+    for (final item in issues.cast<Map<String, Object?>>()) {
+      lines.add('${item['key']}: ${item['summary']}');
+    }
+  }
+
+  String _attachmentUploadedSuccessText({
+    required TrackStateCliTargetType targetType,
+    required String targetValue,
+    required String provider,
+    required Map<String, Object?> data,
+  }) {
+    final attachment = data['attachment']! as Map<String, Object?>;
+    return [
+      'Attachment uploaded',
+      'Target: ${targetType.name} ($targetValue)',
+      'Provider: $provider',
+      'Auth source: ${data['authSource']}',
+      'Issue: ${data['issue']}',
+      'Attachment: ${attachment['name']} (${attachment['id']})',
+    ].join('\n');
+  }
+
+  String _attachmentDownloadedSuccessText({
+    required TrackStateCliTargetType targetType,
+    required String targetValue,
+    required String provider,
+    required Map<String, Object?> data,
+  }) {
+    final attachment = data['attachment']! as Map<String, Object?>;
+    return [
+      'Attachment downloaded',
+      'Target: ${targetType.name} ($targetValue)',
+      'Provider: $provider',
+      'Auth source: ${data['authSource']}',
+      'Issue: ${data['issue']}',
+      'Attachment: ${attachment['name']} (${attachment['id']})',
+      'Saved file: ${data['savedFile']}',
+    ].join('\n');
+  }
+
+  String _mutationSuccessText({
+    required Object? command,
+    required TrackStateCliTargetType targetType,
+    required String targetValue,
+    required String provider,
+    required Map<String, Object?> data,
+  }) {
+    final lines = <String>[
+      'Mutation applied',
+      'Target: ${targetType.name} ($targetValue)',
+      'Provider: $provider',
+      'Auth source: ${data['authSource']}',
+      'Command: $command',
+    ];
+    _appendIssueMutationLines(lines, data);
+    _appendCommentAndLinkMutationLines(lines, data);
+    if (data['revision'] != null) {
+      lines.add('Revision: ${data['revision']}');
+    }
+    return lines.join('\n');
+  }
+
+  void _appendIssueMutationLines(
+    List<String> lines,
+    Map<String, Object?> data,
+  ) {
+    final issue = data['issue'];
+    if (issue is Map<String, Object?>) {
+      lines.add('Issue: ${issue['key']} ${issue['summary'] ?? ''}'.trim());
+    }
+    final deletedIssue = data['deletedIssue'];
+    if (deletedIssue is Map<String, Object?>) {
+      lines.add('Deleted issue: ${deletedIssue['key']}');
+    }
+  }
+
+  void _appendCommentAndLinkMutationLines(
+    List<String> lines,
+    Map<String, Object?> data,
+  ) {
+    final comment = data['comment'];
+    if (comment is Map<String, Object?>) {
+      lines.add('Comment: ${comment['id']}');
+    }
+    final link = data['link'];
+    if (link is Map<String, Object?>) {
+      lines.add(
+        'Link: ${link['type']} ${link['direction']} ${link['target']}',
+      );
+    }
+  }
+
+  String _sessionSuccessText({
+    required TrackStateCliTargetType targetType,
+    required String targetValue,
+    required String provider,
+    required Map<String, Object?> data,
+  }) {
     final user = data['user']! as Map<String, Object?>;
     final permissions = data['permissions']! as Map<String, Object?>;
     return [

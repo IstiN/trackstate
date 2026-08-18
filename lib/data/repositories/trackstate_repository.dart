@@ -488,49 +488,53 @@ class ProviderBackedTrackStateRepository
     if (!force && _hasHydratedScopes(currentIssue, scopes)) {
       return currentIssue;
     }
+    return _hydrateIssueContent(
+      currentIssue,
+      currentSnapshot: currentSnapshot,
+      scopes: scopes,
+      force: force,
+    );
+  }
+
+  Future<TrackStateIssue> _hydrateIssueContent(
+    TrackStateIssue currentIssue, {
+    required TrackerSnapshot currentSnapshot,
+    required Set<IssueHydrationScope> scopes,
+    required bool force,
+  }) async {
     if (currentIssue.storagePath.isEmpty) {
       throw TrackStateRepositoryException(
         'Issue ${currentIssue.key} cannot be hydrated because it has no repository file path.',
       );
     }
-
-    final shouldLoadAttachments =
-        scopes.contains(IssueHydrationScope.attachments) ||
-        currentIssue.hasAttachmentsLoaded;
-    if (_snapshotTree.isEmpty ||
-        _snapshotBlobPaths.isEmpty ||
-        shouldLoadAttachments) {
-      final tree = await _listTreeCached(_provider.dataRef);
-      _snapshotTree = tree;
-      _snapshotBlobPaths = tree
-          .where((entry) => entry.type == 'blob')
-          .map((entry) => entry.path)
-          .toSet();
-    }
-
+    final shouldLoadAttachments = _shouldHydrateScope(
+      scopes,
+      IssueHydrationScope.attachments,
+      currentIssue.hasAttachmentsLoaded,
+    );
+    await _refreshSnapshotTreeIfNeeded(shouldLoadAttachments);
     final issueRoot = _issueRoot(currentIssue.storagePath);
-    final shouldLoadDetail =
-        scopes.contains(IssueHydrationScope.detail) ||
-        currentIssue.hasDetailLoaded;
-    final shouldLoadComments =
-        scopes.contains(IssueHydrationScope.comments) ||
-        currentIssue.hasCommentsLoaded;
+    final shouldLoadDetail = _shouldHydrateScope(
+      scopes,
+      IssueHydrationScope.detail,
+      currentIssue.hasDetailLoaded,
+    );
+    final shouldLoadComments = _shouldHydrateScope(
+      scopes,
+      IssueHydrationScope.comments,
+      currentIssue.hasCommentsLoaded,
+    );
 
-    final markdown = !force && currentIssue.rawMarkdown.isNotEmpty
-        ? currentIssue.rawMarkdown
-        : await _getRepositoryText(currentIssue.storagePath);
+    final markdown = await _loadHydrationMarkdown(currentIssue, force: force);
     final acceptanceMarkdown = shouldLoadDetail
         ? await _tryReadIssueAcceptance(issueRoot)
         : _acceptanceCriteriaMarkdown(currentIssue.acceptanceCriteria);
-    final commentsResult = shouldLoadComments
-        ? await _loadComments(
-            blobPaths: _snapshotBlobPaths,
-            issueRoot: issueRoot,
-            existingComments: force
-                ? const <IssueComment>[]
-                : currentIssue.comments,
-          )
-        : _CommentHydrationResult(comments: currentIssue.comments);
+    final commentsResult = await _loadHydrationComments(
+      currentIssue,
+      force: force,
+      shouldLoad: shouldLoadComments,
+      issueRoot: issueRoot,
+    );
     final repositoryIndexEntry = currentSnapshot.repositoryIndex.entryForKey(
       currentIssue.key,
     );
@@ -573,6 +577,51 @@ class ProviderBackedTrackStateRepository
     return hydratedIssue;
   }
 
+  bool _shouldHydrateScope(
+    Set<IssueHydrationScope> scopes,
+    IssueHydrationScope scope,
+    bool alreadyLoaded,
+  ) => scopes.contains(scope) || alreadyLoaded;
+
+  Future<void> _refreshSnapshotTreeIfNeeded(bool shouldLoadAttachments) async {
+    if (_snapshotTree.isEmpty ||
+        _snapshotBlobPaths.isEmpty ||
+        shouldLoadAttachments) {
+      final tree = await _listTreeCached(_provider.dataRef);
+      _snapshotTree = tree;
+      _snapshotBlobPaths = tree
+          .where((entry) => entry.type == 'blob')
+          .map((entry) => entry.path)
+          .toSet();
+    }
+  }
+
+  Future<String> _loadHydrationMarkdown(
+    TrackStateIssue currentIssue, {
+    required bool force,
+  }) async {
+    if (!force && currentIssue.rawMarkdown.isNotEmpty) {
+      return currentIssue.rawMarkdown;
+    }
+    return _getRepositoryText(currentIssue.storagePath);
+  }
+
+  Future<_CommentHydrationResult> _loadHydrationComments(
+    TrackStateIssue currentIssue, {
+    required bool force,
+    required bool shouldLoad,
+    required String issueRoot,
+  }) async {
+    if (!shouldLoad) {
+      return _CommentHydrationResult(comments: currentIssue.comments);
+    }
+    return _loadComments(
+      blobPaths: _snapshotBlobPaths,
+      issueRoot: issueRoot,
+      existingComments: force ? const <IssueComment>[] : currentIssue.comments,
+    );
+  }
+
   @override
   Future<TrackerSnapshot> saveProjectSettings(
     ProjectSettingsCatalog settings,
@@ -596,12 +645,7 @@ class ProviderBackedTrackStateRepository
     final blobRevisions = {
       for (final entry in blobEntries) entry.path: entry.revision,
     };
-    final projectPath = blobPaths.firstWhere(
-      (path) => path.endsWith('/project.json') || path == 'project.json',
-      orElse: () => throw const TrackStateRepositoryException(
-        'project.json was not found in the repository.',
-      ),
-    );
+    final projectPath = _requireProjectJsonPath(blobPaths);
     final dataRoot = projectPath.contains('/')
         ? projectPath.substring(0, projectPath.lastIndexOf('/'))
         : '';
@@ -630,6 +674,42 @@ class ProviderBackedTrackStateRepository
       configRoot: configRoot,
       defaultLocale: projectJson['defaultLocale']?.toString() ?? 'en',
     );
+    final changes = await _projectSettingsFileChanges(
+      writeBranch: writeBranch,
+      blobPaths: blobPaths,
+      blobRevisions: blobRevisions,
+      projectPath: projectPath,
+      projectJson: projectJson,
+      configRoot: configRoot,
+      normalizedSettings: normalizedSettings,
+      persistedSettings: persistedSettings,
+      existingSupportedLocales: existingSupportedLocales,
+    );
+    await _applyProjectSettingsChanges(changes, writeBranch);
+    markHostedTreeStale();
+    final refreshedSnapshot = await loadSnapshot();
+    _snapshot = refreshedSnapshot;
+    return refreshedSnapshot;
+  }
+
+  String _requireProjectJsonPath(Set<String> blobPaths) => blobPaths.firstWhere(
+    (path) => path.endsWith('/project.json') || path == 'project.json',
+    orElse: () => throw const TrackStateRepositoryException(
+      'project.json was not found in the repository.',
+    ),
+  );
+
+  Future<List<RepositoryFileChange>> _projectSettingsFileChanges({
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required Map<String, String?> blobRevisions,
+    required String projectPath,
+    required Map<String, Object?> projectJson,
+    required String configRoot,
+    required ProjectSettingsCatalog normalizedSettings,
+    required ProjectSettingsCatalog persistedSettings,
+    required List<String> existingSupportedLocales,
+  }) async {
     final changes = <RepositoryFileChange>[
       RepositoryTextFileChange(
         path: projectPath,
@@ -730,85 +810,136 @@ class ProviderBackedTrackStateRepository
           blobRevisions: blobRevisions,
         ),
       ),
+      ...await _settingsLocaleUpserts(
+        writeBranch: writeBranch,
+        blobPaths: blobPaths,
+        blobRevisions: blobRevisions,
+        configRoot: configRoot,
+        normalizedSettings: normalizedSettings,
+        persistedSettings: persistedSettings,
+      ),
+      ...await _settingsLocaleDeletes(
+        writeBranch: writeBranch,
+        blobPaths: blobPaths,
+        blobRevisions: blobRevisions,
+        configRoot: configRoot,
+        normalizedSettings: normalizedSettings,
+        existingSupportedLocales: existingSupportedLocales,
+      ),
     ];
-    for (final locale in normalizedSettings.effectiveSupportedLocales) {
-      final path = _joinPath(configRoot, 'i18n/$locale.json');
-      changes.add(
+    return changes;
+  }
+
+  Future<List<RepositoryFileChange>> _settingsLocaleUpserts({
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required Map<String, String?> blobRevisions,
+    required String configRoot,
+    required ProjectSettingsCatalog normalizedSettings,
+    required ProjectSettingsCatalog persistedSettings,
+  }) async {
+    return [
+      for (final locale in normalizedSettings.effectiveSupportedLocales)
         RepositoryTextFileChange(
-          path: path,
+          path: _joinPath(configRoot, 'i18n/$locale.json'),
           content:
               '${jsonEncode(_localizedLabelsJson(persistedSettings, locale))}\n',
           expectedRevision: await _existingRevision(
-            path: path,
+            path: _joinPath(configRoot, 'i18n/$locale.json'),
             ref: writeBranch,
             blobPaths: blobPaths,
             blobRevisions: blobRevisions,
           ),
         ),
-      );
-    }
-    for (final locale in existingSupportedLocales) {
-      if (normalizedSettings.effectiveSupportedLocales.contains(locale)) {
-        continue;
-      }
-      final path = _joinPath(configRoot, 'i18n/$locale.json');
-      if (!blobPaths.contains(path)) {
-        continue;
-      }
-      changes.add(
-        RepositoryDeleteFileChange(
-          path: path,
-          expectedRevision: await _existingRevision(
-            path: path,
-            ref: writeBranch,
-            blobPaths: blobPaths,
-            blobRevisions: blobRevisions,
+    ];
+  }
+
+  Future<List<RepositoryFileChange>> _settingsLocaleDeletes({
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required Map<String, String?> blobRevisions,
+    required String configRoot,
+    required ProjectSettingsCatalog normalizedSettings,
+    required List<String> existingSupportedLocales,
+  }) async {
+    return [
+      for (final locale in existingSupportedLocales)
+        if (!normalizedSettings.effectiveSupportedLocales.contains(locale) &&
+            blobPaths.contains(_joinPath(configRoot, 'i18n/$locale.json')))
+          RepositoryDeleteFileChange(
+            path: _joinPath(configRoot, 'i18n/$locale.json'),
+            expectedRevision: await _existingRevision(
+              path: _joinPath(configRoot, 'i18n/$locale.json'),
+              ref: writeBranch,
+              blobPaths: blobPaths,
+              blobRevisions: blobRevisions,
+            ),
           ),
-        ),
-      );
-    }
+    ];
+  }
+
+  Future<void> _applyProjectSettingsChanges(
+    List<RepositoryFileChange> changes,
+    String writeBranch,
+  ) async {
     final mutator = _provider as RepositoryFileMutator?;
     if (mutator == null) {
-      for (final change in changes) {
-        switch (change) {
-          case RepositoryTextFileChange():
-            await _provider.writeTextFile(
-              RepositoryWriteRequest(
-                path: change.path,
-                content: change.content,
-                message: 'Update project settings',
-                branch: writeBranch,
-                expectedRevision: change.expectedRevision,
-              ),
-            );
-          case RepositoryDeleteFileChange():
-            throw const TrackStateRepositoryException(
-              'This repository implementation does not support deleting locale configuration files.',
-            );
-          case RepositoryBinaryFileChange():
-            throw const TrackStateRepositoryException(
-              'Project settings do not support binary file changes.',
-            );
-        }
-      }
-    } else {
-      final commitResult = await mutator.applyFileChanges(
-        RepositoryFileChangeRequest(
-          branch: writeBranch,
+      await _applyProjectSettingsChangesWithoutMutator(changes, writeBranch);
+      return;
+    }
+    final commitResult = await mutator.applyFileChanges(
+      RepositoryFileChangeRequest(
+        branch: writeBranch,
+        message: 'Update project settings',
+        changes: changes,
+      ),
+    );
+    if (!commitResult.createdCommit) {
+      throw const TrackStateRepositoryException(
+        projectSettingsNoCommitProducedMessage,
+      );
+    }
+  }
+
+  Future<void> _applyProjectSettingsChangesWithoutMutator(
+    List<RepositoryFileChange> changes,
+    String writeBranch,
+  ) async {
+    for (final change in changes) {
+      await _applyProjectSettingsFileChange(change, writeBranch);
+    }
+  }
+
+  Future<void> _applyProjectSettingsFileChange(
+    RepositoryFileChange change,
+    String writeBranch,
+  ) async {
+    if (change is RepositoryTextFileChange) {
+      await _provider.writeTextFile(
+        RepositoryWriteRequest(
+          path: change.path,
+          content: change.content,
           message: 'Update project settings',
-          changes: changes,
+          branch: writeBranch,
+          expectedRevision: change.expectedRevision,
         ),
       );
-      if (!commitResult.createdCommit) {
-        throw const TrackStateRepositoryException(
-          projectSettingsNoCommitProducedMessage,
-        );
-      }
+      return;
     }
-    markHostedTreeStale();
-    final refreshedSnapshot = await loadSnapshot();
-    _snapshot = refreshedSnapshot;
-    return refreshedSnapshot;
+    throw _unsupportedProjectSettingsChangeException(change);
+  }
+
+  TrackStateRepositoryException _unsupportedProjectSettingsChangeException(
+    RepositoryFileChange change,
+  ) {
+    if (change is RepositoryDeleteFileChange) {
+      return const TrackStateRepositoryException(
+        'This repository implementation does not support deleting locale configuration files.',
+      );
+    }
+    return const TrackStateRepositoryException(
+      'Project settings do not support binary file changes.',
+    );
   }
 
   @override
@@ -847,84 +978,108 @@ class ProviderBackedTrackStateRepository
 
   Future<TrackerSnapshot> _loadSetupSnapshot() async {
     final metadata = await _loadSnapshotInputs();
-    final loadWarnings = metadata.loadWarnings;
-    final tree = metadata.tree;
-    final blobPaths = metadata.blobPaths;
-    final dataRoot = metadata.dataRoot;
-    final repositoryIndex = metadata.repositoryIndex;
-    final project = metadata.project;
-    final hasTrackStateMetadata = metadata.hasTrackStateMetadata;
     if (!usesLocalPersistence) {
-      final summaryIssues = _loadHostedBootstrapIssues(
-        dataRoot: dataRoot,
-        tree: tree,
-        repositoryIndex: repositoryIndex,
-        project: project,
-      );
-      return TrackerSnapshot(
-        project: project,
-        issues: summaryIssues,
-        repositoryIndex: _normalizeRepositoryIndex(
-          repositoryIndex,
-          summaryIssues,
-        ),
-        loadWarnings: loadWarnings,
-        readiness: _hostedBootstrapReadiness(),
-        startupRecovery: _startupRecovery,
-      );
+      return _hostedSetupSnapshot(metadata);
     }
-    final issuePaths =
-        repositoryIndex.entries.isNotEmpty
-              ? repositoryIndex.entries.map((entry) => entry.path).toList()
-              : tree
-                    .where(
-                      (entry) =>
-                          entry.type == 'blob' &&
-                          (hasTrackStateMetadata
-                              ? entry.path.startsWith(
-                                      dataRoot.isEmpty ? '' : '$dataRoot/',
-                                    ) &&
-                                    entry.path.endsWith('/main.md')
-                              : _looksLikeTrackStateIssuePath(entry.path)),
-                    )
-                    .map((entry) => entry.path)
-                    .toList()
-          ..sort();
+    final issuePaths = _localIssuePaths(
+      tree: metadata.tree,
+      dataRoot: metadata.dataRoot,
+      repositoryIndex: metadata.repositoryIndex,
+      hasTrackStateMetadata: metadata.hasTrackStateMetadata,
+    );
     if (issuePaths.isEmpty) {
-      if (usesLocalPersistence && !hasTrackStateMetadata) {
-        return TrackerSnapshot(
-          project: project,
-          issues: const <TrackStateIssue>[],
-          repositoryIndex: repositoryIndex,
-          loadWarnings: loadWarnings,
-          readiness: const TrackerBootstrapReadiness(
-            domainStates: {
-              TrackerDataDomain.projectMeta: TrackerLoadState.ready,
-              TrackerDataDomain.issueSummaries: TrackerLoadState.ready,
-              TrackerDataDomain.repositoryIndex: TrackerLoadState.ready,
-              TrackerDataDomain.issueDetails: TrackerLoadState.ready,
-            },
-            sectionStates: {
-              TrackerSectionKey.dashboard: TrackerLoadState.ready,
-              TrackerSectionKey.board: TrackerLoadState.ready,
-              TrackerSectionKey.search: TrackerLoadState.ready,
-              TrackerSectionKey.hierarchy: TrackerLoadState.ready,
-              TrackerSectionKey.settings: TrackerLoadState.ready,
-            },
-          ),
-          startupRecovery: _startupRecovery,
-        );
+      if (!metadata.hasTrackStateMetadata) {
+        return _emptyLocalSetupSnapshot(metadata);
       }
       throw TrackStateRepositoryException(
-        'No issue markdown files were found under ${dataRoot.isEmpty ? 'repository root' : dataRoot}.',
+        'No issue markdown files were found under ${metadata.dataRoot.isEmpty ? 'repository root' : metadata.dataRoot}.',
       );
     }
+    final issues = await _loadLocalSnapshotIssues(
+      issuePaths: issuePaths,
+      tree: metadata.tree,
+      blobPaths: metadata.blobPaths,
+      project: metadata.project,
+      repositoryIndex: metadata.repositoryIndex,
+    );
+    return _localSnapshotFromIssues(
+      issues: issues,
+      repositoryIndex: metadata.repositoryIndex,
+      metadata: metadata,
+    );
+  }
 
+  TrackerSnapshot _hostedSetupSnapshot(_LoadedSnapshotInputs metadata) {
+    final summaryIssues = _loadHostedBootstrapIssues(
+      dataRoot: metadata.dataRoot,
+      tree: metadata.tree,
+      repositoryIndex: metadata.repositoryIndex,
+      project: metadata.project,
+    );
+    return TrackerSnapshot(
+      project: metadata.project,
+      issues: summaryIssues,
+      repositoryIndex: _normalizeRepositoryIndex(
+        metadata.repositoryIndex,
+        summaryIssues,
+      ),
+      loadWarnings: metadata.loadWarnings,
+      readiness: _hostedBootstrapReadiness(),
+      startupRecovery: _startupRecovery,
+    );
+  }
+
+  List<String> _localIssuePaths({
+    required List<RepositoryTreeEntry> tree,
+    required String dataRoot,
+    required RepositoryIndex repositoryIndex,
+    required bool hasTrackStateMetadata,
+  }) {
+    if (repositoryIndex.entries.isNotEmpty) {
+      return repositoryIndex.entries
+          .map((entry) => entry.path)
+          .toList()
+        ..sort();
+    }
+    return tree
+        .where(
+          (entry) =>
+              entry.type == 'blob' &&
+              (hasTrackStateMetadata
+                  ? entry.path.startsWith(
+                        dataRoot.isEmpty ? '' : '$dataRoot/',
+                      ) &&
+                      entry.path.endsWith('/main.md')
+                  : _looksLikeTrackStateIssuePath(entry.path)),
+        )
+        .map((entry) => entry.path)
+        .toList()
+      ..sort();
+  }
+
+  TrackerSnapshot _emptyLocalSetupSnapshot(_LoadedSnapshotInputs metadata) {
+    return TrackerSnapshot(
+      project: metadata.project,
+      issues: const <TrackStateIssue>[],
+      repositoryIndex: metadata.repositoryIndex,
+      loadWarnings: metadata.loadWarnings,
+      readiness: _localBootstrapReadiness,
+      startupRecovery: _startupRecovery,
+    );
+  }
+
+  Future<List<TrackStateIssue>> _loadLocalSnapshotIssues({
+    required List<String> issuePaths,
+    required List<RepositoryTreeEntry> tree,
+    required Set<String> blobPaths,
+    required ProjectConfig project,
+    required RepositoryIndex repositoryIndex,
+  }) async {
     final indexEntriesByPath = {
       for (final entry in repositoryIndex.entries) entry.path: entry,
     };
     final issues = <TrackStateIssue>[];
-    for (final path in issuePaths..sort()) {
+    for (final path in issuePaths) {
       final markdown = await _getRepositoryText(path);
       final issueRoot = path.substring(0, path.lastIndexOf('/'));
       final acceptancePath = _joinPath(issueRoot, 'acceptance_criteria.md');
@@ -960,6 +1115,14 @@ class ProviderBackedTrackStateRepository
         ),
       );
     }
+    return issues;
+  }
+
+  TrackerSnapshot _localSnapshotFromIssues({
+    required List<TrackStateIssue> issues,
+    required RepositoryIndex repositoryIndex,
+    required _LoadedSnapshotInputs metadata,
+  }) {
     final resolvedIssues = _resolveIssueLinks(issues)
       ..sort((a, b) => a.key.compareTo(b.key));
 
@@ -974,44 +1137,34 @@ class ProviderBackedTrackStateRepository
         issue.withRepositoryIndex(normalizedIndex.entryForKey(issue.key)),
     ]..sort((a, b) => a.key.compareTo(b.key));
     return TrackerSnapshot(
-      project: project,
+      project: metadata.project,
       issues: indexedIssues,
       repositoryIndex: normalizedIndex,
-      loadWarnings: loadWarnings,
-      readiness: const TrackerBootstrapReadiness(
-        domainStates: {
-          TrackerDataDomain.projectMeta: TrackerLoadState.ready,
-          TrackerDataDomain.issueSummaries: TrackerLoadState.ready,
-          TrackerDataDomain.repositoryIndex: TrackerLoadState.ready,
-          TrackerDataDomain.issueDetails: TrackerLoadState.ready,
-        },
-        sectionStates: {
-          TrackerSectionKey.dashboard: TrackerLoadState.ready,
-          TrackerSectionKey.board: TrackerLoadState.ready,
-          TrackerSectionKey.search: TrackerLoadState.ready,
-          TrackerSectionKey.hierarchy: TrackerLoadState.ready,
-          TrackerSectionKey.settings: TrackerLoadState.ready,
-        },
-      ),
+      loadWarnings: metadata.loadWarnings,
+      readiness: _localBootstrapReadiness,
       startupRecovery: _startupRecovery,
     );
   }
 
+  static const _localBootstrapReadiness = TrackerBootstrapReadiness(
+    domainStates: {
+      TrackerDataDomain.projectMeta: TrackerLoadState.ready,
+      TrackerDataDomain.issueSummaries: TrackerLoadState.ready,
+      TrackerDataDomain.repositoryIndex: TrackerLoadState.ready,
+      TrackerDataDomain.issueDetails: TrackerLoadState.ready,
+    },
+    sectionStates: {
+      TrackerSectionKey.dashboard: TrackerLoadState.ready,
+      TrackerSectionKey.board: TrackerLoadState.ready,
+      TrackerSectionKey.search: TrackerLoadState.ready,
+      TrackerSectionKey.hierarchy: TrackerLoadState.ready,
+      TrackerSectionKey.settings: TrackerLoadState.ready,
+    },
+  );
+
   Future<_LoadedSnapshotInputs> _loadSnapshotInputs() async {
     final loadWarnings = <String>[];
-    List<RepositoryTreeEntry> tree;
-    try {
-      tree = await _listTreeCached(_provider.dataRef);
-    } on _HostedStartupProbeTimeout catch (error) {
-      loadWarnings.add(
-        _hostedStartupTimeoutWarning(
-          error.path,
-          fallbackDescription: 'repository tree',
-        ),
-      );
-      _captureHostedStartupRecoveryFromTimeout(error.path);
-      tree = const <RepositoryTreeEntry>[];
-    }
+    final tree = await _loadSnapshotTree(loadWarnings);
     _snapshotTree = tree;
     final blobPaths = tree
         .where((entry) => entry.type == 'blob')
@@ -1023,87 +1176,33 @@ class ProviderBackedTrackStateRepository
       orElse: () => '',
     );
     if (projectPath.isEmpty) {
-      if (!usesLocalPersistence && loadWarnings.isEmpty) {
-        throw const TrackStateRepositoryException(
-          'project.json was not found in the repository.',
-        );
-      }
-      final workspaceName = _repositoryWorkspaceName(_provider.repositoryLabel);
-      return _LoadedSnapshotInputs(
+      return _fallbackSnapshotInputs(
         tree: tree,
         blobPaths: blobPaths,
-        dataRoot: '',
-        project: ProjectConfig(
-          key: _deriveFallbackProjectKey(workspaceName),
-          name: workspaceName,
-          repository: _provider.repositoryLabel,
-          branch: usesLocalPersistence
-              ? await _provider.resolveWriteBranch()
-              : _provider.dataRef,
-          defaultLocale: 'en',
-          supportedLocales: const <String>['en'],
-          issueTypeDefinitions: _issueTypeDefinitions,
-          statusDefinitions: _statusDefinitions,
-          fieldDefinitions: _fieldDefinitions,
-          workflowDefinitions: _workflowDefinitions,
-          priorityDefinitions: _priorityDefinitions,
-          versionDefinitions: _versionDefinitions,
-          componentDefinitions: _componentDefinitions,
-          resolutionDefinitions: _resolutionDefinitions,
-        ),
-        repositoryIndex: const RepositoryIndex(),
         loadWarnings: loadWarnings,
-        hasTrackStateMetadata: false,
       );
     }
     final dataRoot = projectPath.contains('/')
         ? projectPath.substring(0, projectPath.lastIndexOf('/'))
         : '';
     final resolvedBranchFuture = _provider.resolveWriteBranch();
-    Map<String, Object?>? projectJson;
-    try {
-      projectJson = await _loadHostedStartupProbe<Map<String, Object?>>(
-        projectPath,
-        () async =>
-            await _getRepositoryJson(projectPath) as Map<String, Object?>,
-      );
-    } on _HostedStartupProbeTimeout catch (error) {
-      loadWarnings.add(
-        _hostedStartupTimeoutWarning(
-          error.path,
-          fallbackDescription: 'project metadata',
-        ),
-      );
-      _captureHostedStartupRecoveryFromTimeout(error.path);
-    } on GitHubRateLimitException catch (error) {
-      _captureHostedStartupRecovery(error);
-    }
-    final configRoot = projectJson == null
-        ? _defaultConfigRoot(dataRoot)
-        : _resolveConfigRoot(projectJson, dataRoot);
-    final defaultLocale = projectJson?['defaultLocale']?.toString() ?? 'en';
-    final attachmentStorage = projectJson == null
-        ? const ProjectAttachmentStorageSettings()
-        : _resolveAttachmentStorage(projectJson);
-    final supportedLocales = projectJson == null
-        ? const <String>['en']
-        : _resolveSupportedLocales(
-            projectJson: projectJson,
-            blobPaths: blobPaths,
-            configRoot: configRoot,
-            defaultLocale: defaultLocale,
-          );
+    final projectJson = await _probeProjectJson(projectPath, loadWarnings);
+    final defaults = _resolveSnapshotProjectDefaults(
+      projectJson: projectJson,
+      blobPaths: blobPaths,
+      dataRoot: dataRoot,
+    );
     final localizedLabels = await _loadLocalizedLabels(
       blobPaths: blobPaths,
-      configRoot: configRoot,
-      locales: supportedLocales,
+      configRoot: defaults.configRoot,
+      locales: defaults.supportedLocales,
       loadWarnings: loadWarnings,
     );
     final issueTypeWarnings = <String>[];
     final statusWarnings = <String>[];
     final fieldWarnings = <String>[];
     final issueTypesFuture = _loadRequiredConfigEntries(
-      _joinPath(configRoot, 'issue-types.json'),
+      _joinPath(defaults.configRoot, 'issue-types.json'),
       blobPaths: blobPaths,
       localizedLabels: localizedLabels['issueTypes'] ?? const {},
       loadWarnings: issueTypeWarnings,
@@ -1111,7 +1210,7 @@ class ProviderBackedTrackStateRepository
       fallbackEntries: _issueTypeDefinitions,
     );
     final statusesFuture = _loadRequiredConfigEntries(
-      _joinPath(configRoot, 'statuses.json'),
+      _joinPath(defaults.configRoot, 'statuses.json'),
       blobPaths: blobPaths,
       localizedLabels: localizedLabels['statuses'] ?? const {},
       loadWarnings: statusWarnings,
@@ -1119,35 +1218,35 @@ class ProviderBackedTrackStateRepository
       fallbackEntries: _statusDefinitions,
     );
     final fieldsFuture = _getFieldDefinitions(
-      _joinPath(configRoot, 'fields.json'),
+      _joinPath(defaults.configRoot, 'fields.json'),
       blobPaths: blobPaths,
       localizedLabels: localizedLabels['fields'] ?? const {},
       loadWarnings: fieldWarnings,
     );
     final prioritiesFuture = _loadOptionalConfigEntries(
       blobPaths: blobPaths,
-      path: _joinPath(configRoot, 'priorities.json'),
+      path: _joinPath(defaults.configRoot, 'priorities.json'),
       localizedLabels: localizedLabels['priorities'] ?? const {},
       loadWarnings: loadWarnings,
       warningSubject: 'priorities',
     );
     final versionsFuture = _loadOptionalConfigEntries(
       blobPaths: blobPaths,
-      path: _joinPath(configRoot, 'versions.json'),
+      path: _joinPath(defaults.configRoot, 'versions.json'),
       localizedLabels: localizedLabels['versions'] ?? const {},
       loadWarnings: loadWarnings,
       warningSubject: 'versions',
     );
     final componentsFuture = _loadOptionalConfigEntries(
       blobPaths: blobPaths,
-      path: _joinPath(configRoot, 'components.json'),
+      path: _joinPath(defaults.configRoot, 'components.json'),
       localizedLabels: localizedLabels['components'] ?? const {},
       loadWarnings: loadWarnings,
       warningSubject: 'components',
     );
     final resolutionsFuture = _loadOptionalConfigEntries(
       blobPaths: blobPaths,
-      path: _joinPath(configRoot, 'resolutions.json'),
+      path: _joinPath(defaults.configRoot, 'resolutions.json'),
       localizedLabels: localizedLabels['resolutions'] ?? const {},
       loadWarnings: loadWarnings,
       warningSubject: 'resolutions',
@@ -1162,7 +1261,7 @@ class ProviderBackedTrackStateRepository
     final statuses = await statusesFuture;
     final workflowsFuture = _loadWorkflowDefinitions(
       blobPaths: blobPaths,
-      path: _joinPath(configRoot, 'workflows.json'),
+      path: _joinPath(defaults.configRoot, 'workflows.json'),
       statusDefinitions: statuses,
       loadWarnings: loadWarnings,
     );
@@ -1186,8 +1285,8 @@ class ProviderBackedTrackStateRepository
           _startupFallbackProjectName(dataRoot),
       repository: _provider.repositoryLabel,
       branch: await resolvedBranchFuture,
-      defaultLocale: defaultLocale,
-      supportedLocales: supportedLocales,
+      defaultLocale: defaults.defaultLocale,
+      supportedLocales: defaults.supportedLocales,
       issueTypeDefinitions: issueTypes,
       statusDefinitions: statuses,
       fieldDefinitions: fields,
@@ -1196,7 +1295,7 @@ class ProviderBackedTrackStateRepository
       versionDefinitions: versions,
       componentDefinitions: components,
       resolutionDefinitions: resolutions,
-      attachmentStorage: attachmentStorage,
+      attachmentStorage: defaults.attachmentStorage,
     );
     return _LoadedSnapshotInputs(
       tree: tree,
@@ -1206,6 +1305,120 @@ class ProviderBackedTrackStateRepository
       repositoryIndex: repositoryIndex,
       loadWarnings: loadWarnings,
       hasTrackStateMetadata: true,
+    );
+  }
+
+  Future<List<RepositoryTreeEntry>> _loadSnapshotTree(
+    List<String> loadWarnings,
+  ) async {
+    try {
+      return await _listTreeCached(_provider.dataRef);
+    } on _HostedStartupProbeTimeout catch (error) {
+      loadWarnings.add(
+        _hostedStartupTimeoutWarning(
+          error.path,
+          fallbackDescription: 'repository tree',
+        ),
+      );
+      _captureHostedStartupRecoveryFromTimeout(error.path);
+      return const <RepositoryTreeEntry>[];
+    }
+  }
+
+  Future<_LoadedSnapshotInputs> _fallbackSnapshotInputs({
+    required List<RepositoryTreeEntry> tree,
+    required Set<String> blobPaths,
+    required List<String> loadWarnings,
+  }) async {
+    if (!usesLocalPersistence && loadWarnings.isEmpty) {
+      throw const TrackStateRepositoryException(
+        'project.json was not found in the repository.',
+      );
+    }
+    final workspaceName = _repositoryWorkspaceName(_provider.repositoryLabel);
+    return _LoadedSnapshotInputs(
+      tree: tree,
+      blobPaths: blobPaths,
+      dataRoot: '',
+      project: ProjectConfig(
+        key: _deriveFallbackProjectKey(workspaceName),
+        name: workspaceName,
+        repository: _provider.repositoryLabel,
+        branch: usesLocalPersistence
+            ? await _provider.resolveWriteBranch()
+            : _provider.dataRef,
+        defaultLocale: 'en',
+        supportedLocales: const <String>['en'],
+        issueTypeDefinitions: _issueTypeDefinitions,
+        statusDefinitions: _statusDefinitions,
+        fieldDefinitions: _fieldDefinitions,
+        workflowDefinitions: _workflowDefinitions,
+        priorityDefinitions: _priorityDefinitions,
+        versionDefinitions: _versionDefinitions,
+        componentDefinitions: _componentDefinitions,
+        resolutionDefinitions: _resolutionDefinitions,
+      ),
+      repositoryIndex: const RepositoryIndex(),
+      loadWarnings: loadWarnings,
+      hasTrackStateMetadata: false,
+    );
+  }
+
+  Future<Map<String, Object?>?> _probeProjectJson(
+    String projectPath,
+    List<String> loadWarnings,
+  ) async {
+    try {
+      return await _loadHostedStartupProbe<Map<String, Object?>>(
+        projectPath,
+        () async =>
+            await _getRepositoryJson(projectPath) as Map<String, Object?>,
+      );
+    } on _HostedStartupProbeTimeout catch (error) {
+      loadWarnings.add(
+        _hostedStartupTimeoutWarning(
+          error.path,
+          fallbackDescription: 'project metadata',
+        ),
+      );
+      _captureHostedStartupRecoveryFromTimeout(error.path);
+    } on GitHubRateLimitException catch (error) {
+      _captureHostedStartupRecovery(error);
+    }
+    return null;
+  }
+
+  ({
+    String configRoot,
+    String defaultLocale,
+    ProjectAttachmentStorageSettings attachmentStorage,
+    List<String> supportedLocales,
+  })
+  _resolveSnapshotProjectDefaults({
+    required Map<String, Object?>? projectJson,
+    required String dataRoot,
+    required Set<String> blobPaths,
+  }) {
+    final configRoot = projectJson == null
+        ? _defaultConfigRoot(dataRoot)
+        : _resolveConfigRoot(projectJson, dataRoot);
+    final defaultLocale = projectJson?['defaultLocale']?.toString() ?? 'en';
+    final attachmentStorage = projectJson == null
+        ? const ProjectAttachmentStorageSettings()
+        : _resolveAttachmentStorage(projectJson);
+    final supportedLocales = projectJson == null
+        ? const <String>['en']
+        : _resolveSupportedLocales(
+            projectJson: projectJson,
+            blobPaths: blobPaths,
+            configRoot: configRoot,
+            defaultLocale: defaultLocale,
+          );
+    return (
+      configRoot: configRoot,
+      defaultLocale: defaultLocale,
+      attachmentStorage: attachmentStorage,
+      supportedLocales: supportedLocales,
     );
   }
 
@@ -1979,110 +2192,161 @@ class ProviderBackedTrackStateRepository
     required List<String> loadWarnings,
     bool includeLegacyDeletedIndex = true,
   }) async {
-    final tombstonesPath = _joinPath(
-      dataRoot,
-      '.trackstate/index/tombstones.json',
+    final index = await _loadTombstoneIndexEntries(
+      path: _joinPath(dataRoot, '.trackstate/index/tombstones.json'),
+      blobPaths: blobPaths,
+      issueTypeDefinitions: issueTypeDefinitions,
+      loadWarnings: loadWarnings,
     );
+    if (index.aborted) {
+      return _dedupeDeletedIssueTombstones(index.tombstones);
+    }
     final deletedPath = _joinPath(dataRoot, '.trackstate/index/deleted.json');
-    final deleted = <DeletedIssueTombstone>[];
-    if (blobPaths.contains(tombstonesPath)) {
-      Object? json;
-      try {
-        json = await _loadHostedStartupProbe<Object?>(
-          tombstonesPath,
-          () => _getRepositoryJson(tombstonesPath),
-        );
-      } on _HostedStartupProbeTimeout catch (error) {
-        loadWarnings.add(
-          _hostedStartupTimeoutWarning(
-            error.path,
-            fallbackDescription: 'deleted issue index',
-          ),
-        );
-        _captureHostedStartupRecoveryFromTimeout(error.path);
-        return _dedupeDeletedIssueTombstones(deleted);
-      } on GitHubRateLimitException catch (error) {
-        _captureHostedStartupRecovery(error);
-        return _dedupeDeletedIssueTombstones(deleted);
-      }
-      if (json is List) {
-        for (final entry in json.whereType<Map>()) {
-          final tombstonePath =
-              entry['path']?.toString() ?? entry['tombstonePath']?.toString();
-          if (tombstonePath == null || tombstonePath.isEmpty) {
-            deleted.add(
-              _deletedIssueTombstone(
-                entry,
-                issueTypeDefinitions: issueTypeDefinitions,
-              ),
-            );
-            continue;
-          }
-          Object? tombstoneJson;
-          try {
-            tombstoneJson = await _loadHostedStartupProbe<Object?>(
-              tombstonePath,
-              () => _getRepositoryJson(tombstonePath),
-            );
-          } on _HostedStartupProbeTimeout catch (error) {
-            loadWarnings.add(
-              _hostedStartupTimeoutWarning(
-                error.path,
-                fallbackDescription: 'deleted issue metadata',
-              ),
-            );
-            _captureHostedStartupRecoveryFromTimeout(error.path);
-            return _dedupeDeletedIssueTombstones(deleted);
-          } on GitHubRateLimitException catch (error) {
-            _captureHostedStartupRecovery(error);
-            return _dedupeDeletedIssueTombstones(deleted);
-          }
-          if (tombstoneJson is! Map) {
-            throw TrackStateRepositoryException(
-              'Tombstone artifact $tombstonePath did not contain a JSON object.',
-            );
-          }
-          deleted.add(
-            _deletedIssueTombstone(
-              tombstoneJson,
-              issueTypeDefinitions: issueTypeDefinitions,
-            ),
-          );
-        }
-      }
-    }
     if (includeLegacyDeletedIndex && blobPaths.contains(deletedPath)) {
-      Object? json;
-      try {
-        json = await _loadHostedStartupProbe<Object?>(
-          deletedPath,
-          () => _getRepositoryJson(deletedPath),
-        );
-      } on _HostedStartupProbeTimeout catch (error) {
-        loadWarnings.add(
-          _hostedStartupTimeoutWarning(
-            error.path,
-            fallbackDescription: 'legacy deleted issue index',
-          ),
-        );
-        _captureHostedStartupRecoveryFromTimeout(error.path);
-        return _dedupeDeletedIssueTombstones(deleted);
-      } on GitHubRateLimitException catch (error) {
-        _captureHostedStartupRecovery(error);
-        return _dedupeDeletedIssueTombstones(deleted);
+      final legacy = await _loadLegacyDeletedIndexEntries(
+        path: deletedPath,
+        issueTypeDefinitions: issueTypeDefinitions,
+        loadWarnings: loadWarnings,
+      );
+      if (legacy.aborted) {
+        return _dedupeDeletedIssueTombstones(index.tombstones);
       }
-      if (json is List) {
-        deleted.addAll(
-          json.whereType<Map>().map(
-            (entry) => _deletedIssueTombstone(
-              entry,
-              issueTypeDefinitions: issueTypeDefinitions,
-            ),
-          ),
-        );
+      index.tombstones.addAll(legacy.tombstones);
+    }
+    return _dedupeDeletedIssueTombstones(index.tombstones);
+  }
+
+  Future<({List<DeletedIssueTombstone> tombstones, bool aborted})>
+  _loadTombstoneIndexEntries({
+    required String path,
+    required Set<String> blobPaths,
+    required List<TrackStateConfigEntry> issueTypeDefinitions,
+    required List<String> loadWarnings,
+  }) async {
+    final tombstones = <DeletedIssueTombstone>[];
+    if (!blobPaths.contains(path)) {
+      return (tombstones: tombstones, aborted: false);
+    }
+    final outcome = await _probeRepositoryJson(
+      path,
+      loadWarnings: loadWarnings,
+      fallbackDescription: 'deleted issue index',
+    );
+    if (outcome.aborted) {
+      return (tombstones: tombstones, aborted: true);
+    }
+    final json = outcome.value;
+    if (json is! List) {
+      return (tombstones: tombstones, aborted: false);
+    }
+    for (final entry in json.whereType<Map>()) {
+      final tombstone = await _loadTombstoneEntry(
+        entry,
+        issueTypeDefinitions: issueTypeDefinitions,
+        loadWarnings: loadWarnings,
+      );
+      if (tombstone.aborted) {
+        return (tombstones: tombstones, aborted: true);
+      }
+      if (tombstone.tombstone != null) {
+        tombstones.add(tombstone.tombstone!);
       }
     }
-    return _dedupeDeletedIssueTombstones(deleted);
+    return (tombstones: tombstones, aborted: false);
+  }
+
+  Future<({DeletedIssueTombstone? tombstone, bool aborted})>
+  _loadTombstoneEntry(
+    Map entry, {
+    required List<TrackStateConfigEntry> issueTypeDefinitions,
+    required List<String> loadWarnings,
+  }) async {
+    final tombstonePath =
+        entry['path']?.toString() ?? entry['tombstonePath']?.toString();
+    if (tombstonePath == null || tombstonePath.isEmpty) {
+      return (
+        tombstone: _deletedIssueTombstone(
+          entry,
+          issueTypeDefinitions: issueTypeDefinitions,
+        ),
+        aborted: false,
+      );
+    }
+    final outcome = await _probeRepositoryJson(
+      tombstonePath,
+      loadWarnings: loadWarnings,
+      fallbackDescription: 'deleted issue metadata',
+    );
+    if (outcome.aborted) {
+      return (tombstone: null, aborted: true);
+    }
+    if (outcome.value is! Map) {
+      throw TrackStateRepositoryException(
+        'Tombstone artifact $tombstonePath did not contain a JSON object.',
+      );
+    }
+    return (
+      tombstone: _deletedIssueTombstone(
+        outcome.value as Map,
+        issueTypeDefinitions: issueTypeDefinitions,
+      ),
+      aborted: false,
+    );
+  }
+
+  Future<({List<DeletedIssueTombstone> tombstones, bool aborted})>
+  _loadLegacyDeletedIndexEntries({
+    required String path,
+    required List<TrackStateConfigEntry> issueTypeDefinitions,
+    required List<String> loadWarnings,
+  }) async {
+    final outcome = await _probeRepositoryJson(
+      path,
+      loadWarnings: loadWarnings,
+      fallbackDescription: 'legacy deleted issue index',
+    );
+    final json = outcome.value;
+    if (json is! List) {
+      return (
+        tombstones: const <DeletedIssueTombstone>[],
+        aborted: outcome.aborted,
+      );
+    }
+    return (
+      tombstones: [
+        for (final entry in json.whereType<Map>())
+          _deletedIssueTombstone(entry, issueTypeDefinitions: issueTypeDefinitions),
+      ],
+      aborted: false,
+    );
+  }
+
+  Future<({Object? value, bool aborted})> _probeRepositoryJson(
+    String path, {
+    required List<String> loadWarnings,
+    required String fallbackDescription,
+  }) async {
+    try {
+      return (
+        value: await _loadHostedStartupProbe<Object?>(
+          path,
+          () => _getRepositoryJson(path),
+        ),
+        aborted: false,
+      );
+    } on _HostedStartupProbeTimeout catch (error) {
+      loadWarnings.add(
+        _hostedStartupTimeoutWarning(
+          error.path,
+          fallbackDescription: fallbackDescription,
+        ),
+      );
+      _captureHostedStartupRecoveryFromTimeout(error.path);
+      return (value: null, aborted: true);
+    } on GitHubRateLimitException catch (error) {
+      _captureHostedStartupRecovery(error);
+      return (value: null, aborted: true);
+    }
   }
 
   List<RepositoryIssueIndexEntry> _fallbackHostedRepositoryIndexEntries({
@@ -2280,93 +2544,132 @@ class ProviderBackedTrackStateRepository
     required List<RepositoryTreeEntry> tree,
     required String issueRoot,
   }) async {
-    final attachmentPrefix = _joinPath(issueRoot, 'attachments/');
-    final attachmentMetadataPath = _attachmentMetadataPath(issueRoot);
-    final attachmentsById = <String, IssueAttachment>{};
-    if (_snapshotBlobPaths.contains(attachmentMetadataPath)) {
-      final metadataJson = await _getRepositoryJson(attachmentMetadataPath);
-      if (metadataJson is! List) {
-        throw TrackStateRepositoryException(
-          'Attachment metadata in $attachmentMetadataPath must be a JSON array.',
-        );
-      }
-      for (final entry in metadataJson) {
-        if (entry is! Map) {
-          throw TrackStateRepositoryException(
-            'Attachment metadata in $attachmentMetadataPath must contain only objects.',
-          );
-        }
-        final attachment = _parseAttachmentMetadataEntry(
-          entry.cast<Object?, Object?>(),
-        );
-        attachmentsById[attachment.id] = attachment;
-      }
-    }
+    final attachmentsById = await _loadAttachmentMetadataById(issueRoot);
     final historyReader = switch (_provider) {
       final RepositoryHistoryReader supported => supported,
       _ => null,
     };
+    final attachmentPrefix = _joinPath(issueRoot, 'attachments/');
     for (final entry in tree.where(
       (candidate) =>
           candidate.type == 'blob' &&
           candidate.path.startsWith(attachmentPrefix) &&
           candidate.path.length > attachmentPrefix.length,
     )) {
-      RepositoryAttachment? attachment;
-      try {
-        attachment = await _provider.readAttachment(
-          entry.path,
-          ref: _provider.dataRef,
-        );
-      } on TrackStateProviderException catch (error) {
-        // Only skip attachments that are genuinely missing (404). Other read
-        // errors should still surface as deferred section errors.
-        if (error.message.contains('(404):') || error.message.contains('404')) {
-          continue;
-        }
-        rethrow;
+      final blob = await _readAttachmentBlobWithHistory(entry, historyReader);
+      if (blob == null) {
+        continue;
       }
-      List<RepositoryHistoryCommit> history = const <RepositoryHistoryCommit>[];
-      if (historyReader != null) {
-        try {
-          history = await historyReader.listHistory(
-            ref: _provider.dataRef,
-            path: entry.path,
-            limit: 1,
-          );
-        } on TrackStateProviderException {
-          history = const <RepositoryHistoryCommit>[];
-        }
-      }
-      final createdCommit = history.isEmpty ? null : history.last;
-      _snapshotArtifactRevisions[entry.path] = attachment.revision;
+      _snapshotArtifactRevisions[entry.path] = blob.attachment.revision;
       final existing = attachmentsById[entry.path];
       if (existing?.storageBackend == AttachmentStorageMode.githubReleases) {
         continue;
       }
-      attachmentsById[entry.path] = IssueAttachment(
-        id: existing?.id ?? entry.path,
-        name: existing?.name ?? entry.path.split('/').last,
-        mediaType: existing?.mediaType ?? _mediaTypeForPath(entry.path),
-        sizeBytes:
-            existing?.sizeBytes ??
-            attachment.declaredSizeBytes ??
-            attachment.bytes.length,
-        author: existing?.author ?? createdCommit?.author ?? 'unknown',
-        createdAt:
-            existing?.createdAt ?? createdCommit?.timestamp ?? 'from repo',
-        storagePath: existing?.storagePath ?? entry.path,
-        revisionOrOid: _attachmentRevisionOrOid(
-          attachment: attachment,
-          isLfsTracked: attachment.lfsOid != null,
-        ),
-        storageBackend: AttachmentStorageMode.repositoryPath,
-        repositoryPath: entry.path,
-        githubReleaseTag: existing?.githubReleaseTag,
-        githubReleaseAssetName: existing?.githubReleaseAssetName,
+      attachmentsById[entry.path] = _repositoryPathAttachment(
+        entry: entry,
+        existing: existing,
+        attachment: blob.attachment,
+        createdCommit: blob.createdCommit,
       );
     }
     return attachmentsById.values.toList()..sort(_sortAttachmentsNewestFirst);
+  }
+
+  Future<Map<String, IssueAttachment>> _loadAttachmentMetadataById(
+    String issueRoot,
+  ) async {
+    final attachmentsById = <String, IssueAttachment>{};
+    final attachmentMetadataPath = _attachmentMetadataPath(issueRoot);
+    if (!_snapshotBlobPaths.contains(attachmentMetadataPath)) {
+      return attachmentsById;
+    }
+    final metadataJson = await _getRepositoryJson(attachmentMetadataPath);
+    if (metadataJson is! List) {
+      throw TrackStateRepositoryException(
+        'Attachment metadata in $attachmentMetadataPath must be a JSON array.',
+      );
+    }
+    for (final entry in metadataJson) {
+      if (entry is! Map) {
+        throw TrackStateRepositoryException(
+          'Attachment metadata in $attachmentMetadataPath must contain only objects.',
+        );
+      }
+      final attachment = _parseAttachmentMetadataEntry(
+        entry.cast<Object?, Object?>(),
+      );
+      attachmentsById[attachment.id] = attachment;
+    }
+    return attachmentsById;
+  }
+
+  Future<({
+    RepositoryAttachment attachment,
+    RepositoryHistoryCommit? createdCommit,
+  })?>
+  _readAttachmentBlobWithHistory(
+    RepositoryTreeEntry entry,
+    RepositoryHistoryReader? historyReader,
+  ) async {
+    RepositoryAttachment attachment;
+    try {
+      attachment = await _provider.readAttachment(
+        entry.path,
+        ref: _provider.dataRef,
+      );
+    } on TrackStateProviderException catch (error) {
+      // Only skip attachments that are genuinely missing (404). Other read
+      // errors should still surface as deferred section errors.
+      if (error.message.contains('(404):') || error.message.contains('404')) {
+        return null;
+      }
+      rethrow;
+    }
+    List<RepositoryHistoryCommit> history = const <RepositoryHistoryCommit>[];
+    if (historyReader != null) {
+      try {
+        history = await historyReader.listHistory(
+          ref: _provider.dataRef,
+          path: entry.path,
+          limit: 1,
+        );
+      } on TrackStateProviderException {
+        history = const <RepositoryHistoryCommit>[];
+      }
+    }
+    return (
+      attachment: attachment,
+      createdCommit: history.isEmpty ? null : history.last,
+    );
+  }
+
+  IssueAttachment _repositoryPathAttachment({
+    required RepositoryTreeEntry entry,
+    required IssueAttachment? existing,
+    required RepositoryAttachment attachment,
+    required RepositoryHistoryCommit? createdCommit,
+  }) {
+    return IssueAttachment(
+      id: existing?.id ?? entry.path,
+      name: existing?.name ?? entry.path.split('/').last,
+      mediaType: existing?.mediaType ?? _mediaTypeForPath(entry.path),
+      sizeBytes:
+          existing?.sizeBytes ??
+          attachment.declaredSizeBytes ??
+          attachment.bytes.length,
+      author: existing?.author ?? createdCommit?.author ?? 'unknown',
+      createdAt:
+          existing?.createdAt ?? createdCommit?.timestamp ?? 'from repo',
+      storagePath: existing?.storagePath ?? entry.path,
+      revisionOrOid: _attachmentRevisionOrOid(
+        attachment: attachment,
+        isLfsTracked: attachment.lfsOid != null,
+      ),
+      storageBackend: AttachmentStorageMode.repositoryPath,
+      repositoryPath: entry.path,
+      githubReleaseTag: existing?.githubReleaseTag,
+      githubReleaseAssetName: existing?.githubReleaseAssetName,
+    );
   }
 
   @override
@@ -2377,269 +2680,20 @@ class ProviderBackedTrackStateRepository
     final events = <IssueHistoryEntry>[];
     for (final commit in commits) {
       for (final change in commit.changes) {
-        final changedPaths = [
-          if (change.previousPath != null) change.previousPath!,
-          change.path,
-        ];
-        final effectivePath = change.previousPath ?? change.path;
-        if (effectivePath.endsWith('/main.md') ||
-            change.path.endsWith('/main.md')) {
-          final currentMainPath =
-              change.changeType == RepositoryHistoryChangeType.removed
-              ? null
-              : change.path;
-          final previousMainPath =
-              change.changeType == RepositoryHistoryChangeType.added
-              ? null
-              : effectivePath;
-          final currentState = currentMainPath == null
-              ? null
-              : await _loadHistoryIssueState(
-                  ref: commit.sha,
-                  mainPath: currentMainPath,
-                );
-          final previousState =
-              commit.parentSha == null || previousMainPath == null
-              ? null
-              : await _loadHistoryIssueState(
-                  ref: commit.parentSha!,
-                  mainPath: previousMainPath,
-                );
-          if (previousState == null && currentState != null) {
-            events.add(
-              IssueHistoryEntry(
-                commitSha: commit.sha,
-                timestamp: commit.timestamp,
-                author: commit.author,
-                changeType: IssueHistoryChangeType.created,
-                affectedEntity: IssueHistoryEntity.issue,
-                affectedEntityId: currentState.key,
-                summary: 'Created ${currentState.key}',
-                changedPaths: changedPaths,
-              ),
-            );
-            continue;
-          }
-          if (previousState == null || currentState == null) {
-            continue;
-          }
-          if (previousState.isArchived != currentState.isArchived) {
-            events.add(
-              IssueHistoryEntry(
-                commitSha: commit.sha,
-                timestamp: commit.timestamp,
-                author: commit.author,
-                changeType: currentState.isArchived
-                    ? IssueHistoryChangeType.archived
-                    : IssueHistoryChangeType.restored,
-                affectedEntity: IssueHistoryEntity.issue,
-                affectedEntityId: currentState.key,
-                summary: currentState.isArchived
-                    ? 'Archived ${currentState.key}'
-                    : 'Restored ${currentState.key}',
-                changedPaths: changedPaths,
-                before: previousState.isArchived.toString(),
-                after: currentState.isArchived.toString(),
-              ),
-            );
-          }
-          if (previousMainPath != change.path ||
-              previousState.parentKey != currentState.parentKey ||
-              previousState.epicKey != currentState.epicKey) {
-            events.add(
-              IssueHistoryEntry(
-                commitSha: commit.sha,
-                timestamp: commit.timestamp,
-                author: commit.author,
-                changeType: IssueHistoryChangeType.moved,
-                affectedEntity: IssueHistoryEntity.hierarchy,
-                affectedEntityId: currentState.key,
-                summary: 'Moved ${currentState.key} in the hierarchy',
-                changedPaths: changedPaths,
-                before:
-                    previousState.parentKey ??
-                    previousState.epicKey ??
-                    previousMainPath,
-                after:
-                    currentState.parentKey ??
-                    currentState.epicKey ??
-                    change.path,
-              ),
-            );
-          }
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'summary',
-            before: previousState.summary,
-            after: currentState.summary,
-          );
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'description',
-            before: previousState.description,
-            after: currentState.description,
-          );
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'status',
-            before: previousState.statusId,
-            after: currentState.statusId,
-          );
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'priority',
-            before: previousState.priorityId,
-            after: currentState.priorityId,
-          );
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'assignee',
-            before: previousState.assignee,
-            after: currentState.assignee,
-          );
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'labels',
-            before: previousState.labels.join(', '),
-            after: currentState.labels.join(', '),
-          );
-          _addHistoryFieldEvent(
-            events,
-            commit: commit,
-            changedPaths: changedPaths,
-            issueKey: currentState.key,
-            fieldName: 'acceptanceCriteria',
-            before: previousState.acceptanceCriteria.join('\n'),
-            after: currentState.acceptanceCriteria.join('\n'),
-          );
-          continue;
-        }
-        if (_isIssueCommentPath(effectivePath)) {
-          final commentId = effectivePath.split('/').last.replaceAll('.md', '');
-          final currentMarkdown =
-              change.changeType == RepositoryHistoryChangeType.removed
-              ? null
-              : await _tryReadTextAtRef(change.path, commit.sha);
-          final previousMarkdown =
-              commit.parentSha == null ||
-                  change.changeType == RepositoryHistoryChangeType.added
-              ? null
-              : await _tryReadTextAtRef(effectivePath, commit.parentSha!);
-          final currentComment = currentMarkdown == null
-              ? null
-              : _parseComment(change.path, currentMarkdown);
-          final previousComment = previousMarkdown == null
-              ? null
-              : _parseComment(effectivePath, previousMarkdown);
-          if (change.changeType == RepositoryHistoryChangeType.added) {
-            events.add(
-              IssueHistoryEntry(
-                commitSha: commit.sha,
-                timestamp: commit.timestamp,
-                author: commit.author,
-                changeType: IssueHistoryChangeType.added,
-                affectedEntity: IssueHistoryEntity.comment,
-                affectedEntityId: commentId,
-                summary: 'Added comment $commentId',
-                changedPaths: changedPaths,
-                after: currentComment?.body,
-              ),
-            );
-          } else if (change.changeType == RepositoryHistoryChangeType.removed) {
-            events.add(
-              IssueHistoryEntry(
-                commitSha: commit.sha,
-                timestamp: commit.timestamp,
-                author: commit.author,
-                changeType: IssueHistoryChangeType.removed,
-                affectedEntity: IssueHistoryEntity.comment,
-                affectedEntityId: commentId,
-                summary: 'Removed comment $commentId',
-                changedPaths: changedPaths,
-                before: previousComment?.body,
-              ),
-            );
-          } else if (previousComment != null &&
-              currentComment != null &&
-              previousComment.body != currentComment.body) {
-            events.add(
-              IssueHistoryEntry(
-                commitSha: commit.sha,
-                timestamp: commit.timestamp,
-                author: commit.author,
-                changeType: IssueHistoryChangeType.updated,
-                affectedEntity: IssueHistoryEntity.comment,
-                affectedEntityId: currentComment.id,
-                summary: 'Updated comment ${currentComment.id}',
-                changedPaths: changedPaths,
-                before: previousComment.body,
-                after: currentComment.body,
-              ),
-            );
-          }
-          continue;
-        }
-        if (_isIssueAttachmentPath(effectivePath)) {
-          final currentSegments = change.path.split('/');
-          final previousSegments = effectivePath.split('/');
-          final attachmentName = currentSegments.isNotEmpty
-              ? currentSegments.last
-              : previousSegments.isNotEmpty
-              ? previousSegments.last
-              : 'attachment';
-          events.add(
-            IssueHistoryEntry(
-              commitSha: commit.sha,
-              timestamp: commit.timestamp,
-              author: commit.author,
-              changeType: switch (change.changeType) {
-                RepositoryHistoryChangeType.added =>
-                  IssueHistoryChangeType.added,
-                RepositoryHistoryChangeType.removed =>
-                  IssueHistoryChangeType.removed,
-                RepositoryHistoryChangeType.renamed =>
-                  IssueHistoryChangeType.moved,
-                RepositoryHistoryChangeType.modified =>
-                  IssueHistoryChangeType.updated,
-              },
-              affectedEntity: IssueHistoryEntity.attachment,
-              affectedEntityId: attachmentName,
-              summary: switch (change.changeType) {
-                RepositoryHistoryChangeType.added =>
-                  'Added attachment $attachmentName',
-                RepositoryHistoryChangeType.removed =>
-                  'Removed attachment $attachmentName',
-                RepositoryHistoryChangeType.renamed =>
-                  'Moved attachment $attachmentName',
-                RepositoryHistoryChangeType.modified =>
-                  'Updated attachment $attachmentName',
-              },
-              changedPaths: changedPaths,
-              before: change.previousPath,
-              after: change.path,
-            ),
-          );
-        }
+        await _normalizeHistoryChange(
+          events: events,
+          commit: commit,
+          change: change,
+        );
       }
     }
+    return _historyEventsForIssue(events, issue);
+  }
+
+  List<IssueHistoryEntry> _historyEventsForIssue(
+    List<IssueHistoryEntry> events,
+    TrackStateIssue issue,
+  ) {
     return events
         .where(
           (entry) =>
@@ -2649,6 +2703,438 @@ class ProviderBackedTrackStateRepository
         )
         .toList(growable: false);
   }
+
+  Future<void> _normalizeHistoryChange({
+    required List<IssueHistoryEntry> events,
+    required RepositoryHistoryCommit commit,
+    required RepositoryHistoryFileChange change,
+  }) async {
+    final changedPaths = [
+      if (change.previousPath != null) change.previousPath!,
+      change.path,
+    ];
+    final effectivePath = change.previousPath ?? change.path;
+    if (effectivePath.endsWith('/main.md') ||
+        change.path.endsWith('/main.md')) {
+      await _normalizeMainFileHistoryChange(
+        events: events,
+        commit: commit,
+        change: change,
+        changedPaths: changedPaths,
+        effectivePath: effectivePath,
+      );
+      return;
+    }
+    if (_isIssueCommentPath(effectivePath)) {
+      await _normalizeCommentHistoryChange(
+        events: events,
+        commit: commit,
+        change: change,
+        changedPaths: changedPaths,
+        effectivePath: effectivePath,
+      );
+      return;
+    }
+    if (_isIssueAttachmentPath(effectivePath)) {
+      _normalizeAttachmentHistoryChange(
+        events: events,
+        commit: commit,
+        change: change,
+        changedPaths: changedPaths,
+        effectivePath: effectivePath,
+      );
+    }
+  }
+
+  Future<void> _normalizeMainFileHistoryChange({
+    required List<IssueHistoryEntry> events,
+    required RepositoryHistoryCommit commit,
+    required RepositoryHistoryFileChange change,
+    required List<String> changedPaths,
+    required String effectivePath,
+  }) async {
+    final states = await _loadMainFileChangeStates(commit, change, effectivePath);
+    final previousState = states.previousState;
+    final currentState = states.currentState;
+    if (_isCreatedHistoryChange(previousState, currentState)) {
+      events.add(
+        IssueHistoryEntry(
+          commitSha: commit.sha,
+          timestamp: commit.timestamp,
+          author: commit.author,
+          changeType: IssueHistoryChangeType.created,
+          affectedEntity: IssueHistoryEntity.issue,
+          affectedEntityId: currentState!.key,
+          summary: 'Created ${currentState.key}',
+          changedPaths: changedPaths,
+        ),
+      );
+      return;
+    }
+    if (previousState == null || currentState == null) {
+      return;
+    }
+    _addIssueArchivedEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      previousState: previousState,
+      currentState: currentState,
+    );
+    _addIssueMovedEvent(
+      events,
+      commit: commit,
+      change: change,
+      changedPaths: changedPaths,
+      previousState: previousState,
+      currentState: currentState,
+      previousMainPath: states.previousMainPath,
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'summary',
+      before: previousState.summary,
+      after: currentState.summary,
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'description',
+      before: previousState.description,
+      after: currentState.description,
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'status',
+      before: previousState.statusId,
+      after: currentState.statusId,
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'priority',
+      before: previousState.priorityId,
+      after: currentState.priorityId,
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'assignee',
+      before: previousState.assignee,
+      after: currentState.assignee,
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'labels',
+      before: previousState.labels.join(', '),
+      after: currentState.labels.join(', '),
+    );
+    _addHistoryFieldEvent(
+      events,
+      commit: commit,
+      changedPaths: changedPaths,
+      issueKey: currentState.key,
+      fieldName: 'acceptanceCriteria',
+      before: previousState.acceptanceCriteria.join('\n'),
+      after: currentState.acceptanceCriteria.join('\n'),
+    );
+  }
+
+  Future<({
+    _HistoryIssueState? previousState,
+    _HistoryIssueState? currentState,
+    String? previousMainPath,
+  })>
+  _loadMainFileChangeStates(
+    RepositoryHistoryCommit commit,
+    RepositoryHistoryFileChange change,
+    String effectivePath,
+  ) async {
+    final currentMainPath =
+        change.changeType == RepositoryHistoryChangeType.removed
+        ? null
+        : change.path;
+    final previousMainPath =
+        change.changeType == RepositoryHistoryChangeType.added
+        ? null
+        : effectivePath;
+    final currentState = currentMainPath == null
+        ? null
+        : await _loadHistoryIssueState(ref: commit.sha, mainPath: currentMainPath);
+    final previousState =
+        commit.parentSha == null || previousMainPath == null
+        ? null
+        : await _loadHistoryIssueState(
+            ref: commit.parentSha!,
+            mainPath: previousMainPath,
+          );
+    return (
+      currentState: currentState,
+      previousState: previousState,
+      previousMainPath: previousMainPath,
+    );
+  }
+
+  bool _isCreatedHistoryChange(
+    _HistoryIssueState? previousState,
+    _HistoryIssueState? currentState,
+  ) => previousState == null && currentState != null;
+
+  void _addIssueArchivedEvent(
+    List<IssueHistoryEntry> events, {
+    required RepositoryHistoryCommit commit,
+    required List<String> changedPaths,
+    required _HistoryIssueState previousState,
+    required _HistoryIssueState currentState,
+  }) {
+    if (previousState.isArchived == currentState.isArchived) {
+      return;
+    }
+    events.add(
+      _archivedIssueHistoryEntry(
+        commit: commit,
+        changedPaths: changedPaths,
+        previousState: previousState,
+        currentState: currentState,
+      ),
+    );
+  }
+
+  IssueHistoryEntry _archivedIssueHistoryEntry({
+    required RepositoryHistoryCommit commit,
+    required List<String> changedPaths,
+    required _HistoryIssueState previousState,
+    required _HistoryIssueState currentState,
+  }) {
+    final archived = currentState.isArchived;
+    return IssueHistoryEntry(
+      commitSha: commit.sha,
+      timestamp: commit.timestamp,
+      author: commit.author,
+      changeType: archived
+          ? IssueHistoryChangeType.archived
+          : IssueHistoryChangeType.restored,
+      affectedEntity: IssueHistoryEntity.issue,
+      affectedEntityId: currentState.key,
+      summary: archived
+          ? 'Archived ${currentState.key}'
+          : 'Restored ${currentState.key}',
+      changedPaths: changedPaths,
+      before: previousState.isArchived.toString(),
+      after: currentState.isArchived.toString(),
+    );
+  }
+
+  void _addIssueMovedEvent(
+    List<IssueHistoryEntry> events, {
+    required RepositoryHistoryCommit commit,
+    required RepositoryHistoryFileChange change,
+    required List<String> changedPaths,
+    required _HistoryIssueState previousState,
+    required _HistoryIssueState currentState,
+    required String? previousMainPath,
+  }) {
+    if (!_issueHierarchyChanged(
+      previousState: previousState,
+      currentState: currentState,
+      previousMainPath: previousMainPath,
+      changePath: change.path,
+    )) {
+      return;
+    }
+    events.add(
+      IssueHistoryEntry(
+        commitSha: commit.sha,
+        timestamp: commit.timestamp,
+        author: commit.author,
+        changeType: IssueHistoryChangeType.moved,
+        affectedEntity: IssueHistoryEntity.hierarchy,
+        affectedEntityId: currentState.key,
+        summary: 'Moved ${currentState.key} in the hierarchy',
+        changedPaths: changedPaths,
+        before:
+            previousState.parentKey ??
+            previousState.epicKey ??
+            previousMainPath,
+        after: currentState.parentKey ?? currentState.epicKey ?? change.path,
+      ),
+    );
+  }
+
+  bool _issueHierarchyChanged({
+    required _HistoryIssueState previousState,
+    required _HistoryIssueState currentState,
+    required String? previousMainPath,
+    required String changePath,
+  }) =>
+      previousMainPath == changePath ||
+      previousState.parentKey != currentState.parentKey ||
+      previousState.epicKey != currentState.epicKey;
+
+  Future<void> _normalizeCommentHistoryChange({
+    required List<IssueHistoryEntry> events,
+    required RepositoryHistoryCommit commit,
+    required RepositoryHistoryFileChange change,
+    required List<String> changedPaths,
+    required String effectivePath,
+  }) async {
+    final commentId = effectivePath.split('/').last.replaceAll('.md', '');
+    final comments = await _loadChangedCommentStates(
+      commit,
+      change,
+      effectivePath,
+    );
+    final currentComment = comments.current;
+    final previousComment = comments.previous;
+    if (change.changeType == RepositoryHistoryChangeType.added) {
+      events.add(
+        IssueHistoryEntry(
+          commitSha: commit.sha,
+          timestamp: commit.timestamp,
+          author: commit.author,
+          changeType: IssueHistoryChangeType.added,
+          affectedEntity: IssueHistoryEntity.comment,
+          affectedEntityId: commentId,
+          summary: 'Added comment $commentId',
+          changedPaths: changedPaths,
+          after: currentComment?.body,
+        ),
+      );
+    } else if (change.changeType == RepositoryHistoryChangeType.removed) {
+      events.add(
+        IssueHistoryEntry(
+          commitSha: commit.sha,
+          timestamp: commit.timestamp,
+          author: commit.author,
+          changeType: IssueHistoryChangeType.removed,
+          affectedEntity: IssueHistoryEntity.comment,
+          affectedEntityId: commentId,
+          summary: 'Removed comment $commentId',
+          changedPaths: changedPaths,
+          before: previousComment?.body,
+        ),
+      );
+    } else if (_commentBodyChanged(previousComment, currentComment)) {
+      events.add(
+        IssueHistoryEntry(
+          commitSha: commit.sha,
+          timestamp: commit.timestamp,
+          author: commit.author,
+          changeType: IssueHistoryChangeType.updated,
+          affectedEntity: IssueHistoryEntity.comment,
+          affectedEntityId: currentComment!.id,
+          summary: 'Updated comment ${currentComment.id}',
+          changedPaths: changedPaths,
+          before: previousComment!.body,
+          after: currentComment.body,
+        ),
+      );
+    }
+  }
+
+  bool _commentBodyChanged(
+    IssueComment? previousComment,
+    IssueComment? currentComment,
+  ) =>
+      previousComment != null &&
+      currentComment != null &&
+      previousComment.body != currentComment.body;
+
+  Future<({IssueComment? current, IssueComment? previous})>
+  _loadChangedCommentStates(
+    RepositoryHistoryCommit commit,
+    RepositoryHistoryFileChange change,
+    String effectivePath,
+  ) async {
+    final currentMarkdown =
+        change.changeType == RepositoryHistoryChangeType.removed
+        ? null
+        : await _tryReadTextAtRef(change.path, commit.sha);
+    final previousMarkdown =
+        commit.parentSha == null ||
+            change.changeType == RepositoryHistoryChangeType.added
+        ? null
+        : await _tryReadTextAtRef(effectivePath, commit.parentSha!);
+    return (
+      current: currentMarkdown == null
+          ? null
+          : _parseComment(change.path, currentMarkdown),
+      previous: previousMarkdown == null
+          ? null
+          : _parseComment(effectivePath, previousMarkdown),
+    );
+  }
+
+  void _normalizeAttachmentHistoryChange({
+    required List<IssueHistoryEntry> events,
+    required RepositoryHistoryCommit commit,
+    required RepositoryHistoryFileChange change,
+    required List<String> changedPaths,
+    required String effectivePath,
+  }) {
+    final attachmentName = _attachmentChangeName(change, effectivePath);
+    events.add(
+      IssueHistoryEntry(
+        commitSha: commit.sha,
+        timestamp: commit.timestamp,
+        author: commit.author,
+        changeType: _attachmentChangeType(change.changeType),
+        affectedEntity: IssueHistoryEntity.attachment,
+        affectedEntityId: attachmentName,
+        summary: _attachmentChangeSummary(change.changeType, attachmentName),
+        changedPaths: changedPaths,
+        before: change.previousPath,
+        after: change.path,
+      ),
+    );
+  }
+
+  String _attachmentChangeName(
+    RepositoryHistoryFileChange change,
+    String effectivePath,
+  ) {
+    final currentSegments = change.path.split('/');
+    final previousSegments = effectivePath.split('/');
+    return currentSegments.isNotEmpty
+        ? currentSegments.last
+        : previousSegments.isNotEmpty
+        ? previousSegments.last
+        : 'attachment';
+  }
+
+  IssueHistoryChangeType _attachmentChangeType(
+    RepositoryHistoryChangeType changeType,
+  ) => switch (changeType) {
+    RepositoryHistoryChangeType.added => IssueHistoryChangeType.added,
+    RepositoryHistoryChangeType.removed => IssueHistoryChangeType.removed,
+    RepositoryHistoryChangeType.renamed => IssueHistoryChangeType.moved,
+    RepositoryHistoryChangeType.modified => IssueHistoryChangeType.updated,
+  };
+
+  String _attachmentChangeSummary(
+    RepositoryHistoryChangeType changeType,
+    String attachmentName,
+  ) => switch (changeType) {
+    RepositoryHistoryChangeType.added => 'Added attachment $attachmentName',
+    RepositoryHistoryChangeType.removed => 'Removed attachment $attachmentName',
+    RepositoryHistoryChangeType.renamed => 'Moved attachment $attachmentName',
+    RepositoryHistoryChangeType.modified => 'Updated attachment $attachmentName',
+  };
 
   void _addHistoryFieldEvent(
     List<IssueHistoryEntry> events, {
@@ -2837,29 +3323,6 @@ class ProviderBackedTrackStateRepository
       return;
     }
 
-    TrackStateIssue? issueForArtifactPath(
-      Map<String, TrackStateIssue> issuesByKey,
-      String path,
-    ) {
-      TrackStateIssue? bestMatch;
-      for (final issue in issuesByKey.values) {
-        if (issue.storagePath.isEmpty) {
-          continue;
-        }
-        final issueRoot = _issueRoot(issue.storagePath);
-        if (_isIssueArtifactPath(
-          issueStoragePath: issue.storagePath,
-          candidatePath: path,
-        )) {
-          if (bestMatch == null ||
-              issueRoot.length > _issueRoot(bestMatch.storagePath).length) {
-            bestMatch = issue;
-          }
-        }
-      }
-      return bestMatch;
-    }
-
     final previousIssuesByKey = {
       for (final issue in previousSnapshot.issues)
         if (issue.storagePath.isNotEmpty) issue.key: issue,
@@ -2868,8 +3331,22 @@ class ProviderBackedTrackStateRepository
       for (final issue in nextSnapshot.issues)
         if (issue.storagePath.isNotEmpty) issue.key: issue,
     };
+    _rebaseArtifactRevisionPaths(
+      previousRevisions: previousRevisions,
+      previousIssuesByKey: previousIssuesByKey,
+      nextIssuesByKey: nextIssuesByKey,
+      blobPaths: blobPaths,
+    );
+  }
+
+  void _rebaseArtifactRevisionPaths({
+    required Map<String, String?> previousRevisions,
+    required Map<String, TrackStateIssue> previousIssuesByKey,
+    required Map<String, TrackStateIssue> nextIssuesByKey,
+    required Set<String> blobPaths,
+  }) {
     for (final entry in previousRevisions.entries) {
-      final previousIssue = issueForArtifactPath(
+      final previousIssue = _issueForArtifactPath(
         previousIssuesByKey,
         entry.key,
       );
@@ -2890,6 +3367,29 @@ class ProviderBackedTrackStateRepository
       }
       _snapshotArtifactRevisions[rebasedPath] = entry.value;
     }
+  }
+
+  TrackStateIssue? _issueForArtifactPath(
+    Map<String, TrackStateIssue> issuesByKey,
+    String path,
+  ) {
+    TrackStateIssue? bestMatch;
+    for (final issue in issuesByKey.values) {
+      if (issue.storagePath.isEmpty) {
+        continue;
+      }
+      if (_isIssueArtifactPath(
+        issueStoragePath: issue.storagePath,
+        candidatePath: path,
+      )) {
+        if (bestMatch == null ||
+            _issueRoot(issue.storagePath).length >
+                _issueRoot(bestMatch.storagePath).length) {
+          bestMatch = issue;
+        }
+      }
+    }
+    return bestMatch;
   }
 }
 

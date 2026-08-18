@@ -420,98 +420,117 @@ IssueComment _parseComment(String path, String markdown) {
 Map<String, Object?> _frontmatter(String markdown) {
   final lines = const LineSplitter().convert(markdown);
   if (lines.isEmpty || lines.first.trim() != '---') return const {};
-  final result = <String, Object?>{};
+  final parser = _FrontmatterParser();
+  for (final rawLine in lines.skip(1)) {
+    if (rawLine.trim() == '---') break;
+    if (rawLine.trim().isEmpty) continue;
+    parser.parseLine(rawLine);
+  }
+  return parser.result;
+}
+
+class _FrontmatterParser {
+  static final RegExp _listItemPattern = RegExp(r'^-\s+(.+)$');
+  static final RegExp _keyValuePattern = RegExp(r'^([A-Za-z0-9_-]+):\s*(.*)$');
+
+  final Map<String, Object?> result = <String, Object?>{};
   String? pendingRootKey;
   String? activeRootListKey;
   String? activeMapKey;
   String? pendingMapListKey;
 
-  for (final rawLine in lines.skip(1)) {
-    if (rawLine.trim() == '---') break;
-    if (rawLine.trim().isEmpty) continue;
-
+  void parseLine(String rawLine) {
+    final trimmed = rawLine.trimRight().trimLeft();
     final indent = rawLine.length - rawLine.trimLeft().length;
-    final line = rawLine.trimRight();
-    final trimmed = line.trimLeft();
-    final listItem = RegExp(r'^-\s+(.+)$').firstMatch(trimmed);
-    final keyValue = RegExp(r'^([A-Za-z0-9_-]+):\s*(.*)$').firstMatch(trimmed);
-
     if (indent == 0) {
-      pendingRootKey = null;
-      activeRootListKey = null;
-      activeMapKey = null;
-      pendingMapListKey = null;
-      if (keyValue == null) continue;
-      final key = keyValue.group(1)!;
-      final rawValue = keyValue.group(2)!.trim();
-      if (rawValue.isEmpty) {
-        pendingRootKey = key;
-        result[key] = null;
-      } else {
-        result[key] = _parseScalar(rawValue);
-      }
-      continue;
-    }
-
-    if (indent == 2) {
-      if (pendingRootKey != null) {
-        if (listItem != null) {
-          final list = <Object?>[];
-          result[pendingRootKey] = list;
-          activeRootListKey = pendingRootKey;
-          pendingRootKey = null;
-          list.add(_parseScalar(listItem.group(1)!));
-          continue;
-        }
-        if (keyValue != null) {
-          final map = <String, Object?>{};
-          result[pendingRootKey] = map;
-          activeMapKey = pendingRootKey;
-          pendingRootKey = null;
-          final nestedKey = keyValue.group(1)!;
-          final nestedValue = keyValue.group(2)!.trim();
-          if (nestedValue.isEmpty) {
-            pendingMapListKey = nestedKey;
-            map[nestedKey] = null;
-          } else {
-            map[nestedKey] = _parseScalar(nestedValue);
-          }
-          continue;
-        }
-      }
-      if (activeRootListKey != null && listItem != null) {
-        (result[activeRootListKey] as List<Object?>).add(
-          _parseScalar(listItem.group(1)!),
-        );
-        continue;
-      }
-      if (activeMapKey != null) {
-        final map = result[activeMapKey] as Map<String, Object?>;
-        if (keyValue != null) {
-          final nestedKey = keyValue.group(1)!;
-          final nestedValue = keyValue.group(2)!.trim();
-          if (nestedValue.isEmpty) {
-            pendingMapListKey = nestedKey;
-            map[nestedKey] = null;
-          } else {
-            pendingMapListKey = null;
-            map[nestedKey] = _parseScalar(nestedValue);
-          }
-          continue;
-        }
-      }
-    }
-
-    if (indent == 4 && activeMapKey != null && pendingMapListKey != null) {
-      final map = result[activeMapKey] as Map<String, Object?>;
-      if (listItem == null) continue;
-      final list = (map[pendingMapListKey] as List<Object?>?) ?? <Object?>[];
-      map[pendingMapListKey] = list;
-      list.add(_parseScalar(listItem.group(1)!));
+      _parseRootLine(trimmed);
+    } else if (indent == 2) {
+      _parseNestedLine(trimmed);
+    } else if (indent == 4 && activeMapKey != null && pendingMapListKey != null) {
+      _parseMapListLine(trimmed);
     }
   }
 
-  return result;
+  void _parseRootLine(String trimmed) {
+    pendingRootKey = null;
+    activeRootListKey = null;
+    activeMapKey = null;
+    pendingMapListKey = null;
+    final keyValue = _keyValuePattern.firstMatch(trimmed);
+    if (keyValue == null) return;
+    final key = keyValue.group(1)!;
+    final rawValue = keyValue.group(2)!.trim();
+    if (rawValue.isEmpty) {
+      pendingRootKey = key;
+      result[key] = null;
+    } else {
+      result[key] = _parseScalar(rawValue);
+    }
+  }
+
+  void _parseNestedLine(String trimmed) {
+    final listItem = _listItemPattern.firstMatch(trimmed);
+    final keyValue = _keyValuePattern.firstMatch(trimmed);
+    if (pendingRootKey != null) {
+      if (listItem != null) {
+        _startRootList(listItem.group(1)!);
+      } else if (keyValue != null) {
+        _startRootMap(keyValue.group(1)!, keyValue.group(2)!.trim());
+      }
+      return;
+    }
+    if (activeRootListKey != null && listItem != null) {
+      (result[activeRootListKey] as List<Object?>).add(
+        _parseScalar(listItem.group(1)!),
+      );
+      return;
+    }
+    if (activeMapKey != null && keyValue != null) {
+      _appendMapEntry(keyValue.group(1)!, keyValue.group(2)!.trim());
+    }
+  }
+
+  void _startRootList(String item) {
+    final list = <Object?>[];
+    result[pendingRootKey!] = list;
+    activeRootListKey = pendingRootKey;
+    pendingRootKey = null;
+    list.add(_parseScalar(item));
+  }
+
+  void _startRootMap(String nestedKey, String nestedValue) {
+    final map = <String, Object?>{};
+    result[pendingRootKey!] = map;
+    activeMapKey = pendingRootKey;
+    pendingRootKey = null;
+    if (nestedValue.isEmpty) {
+      pendingMapListKey = nestedKey;
+      map[nestedKey] = null;
+    } else {
+      map[nestedKey] = _parseScalar(nestedValue);
+    }
+  }
+
+  void _appendMapEntry(String nestedKey, String nestedValue) {
+    final map = result[activeMapKey!] as Map<String, Object?>;
+    if (nestedValue.isEmpty) {
+      pendingMapListKey = nestedKey;
+      map[nestedKey] = null;
+    } else {
+      pendingMapListKey = null;
+      map[nestedKey] = _parseScalar(nestedValue);
+    }
+  }
+
+  void _parseMapListLine(String trimmed) {
+    final listItem = _listItemPattern.firstMatch(trimmed);
+    if (listItem == null) return;
+    final map = result[activeMapKey!] as Map<String, Object?>;
+    final listKey = pendingMapListKey!;
+    final list = (map[listKey] as List<Object?>?) ?? <Object?>[];
+    map[listKey] = list;
+    list.add(_parseScalar(listItem.group(1)!));
+  }
 }
 
 Object? _parseScalar(String value) {
@@ -519,20 +538,32 @@ Object? _parseScalar(String value) {
   if (trimmed == 'null') return null;
   if (trimmed == 'true') return true;
   if (trimmed == 'false') return false;
-  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-      (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-    final structuredValue = _parseInlineStructuredValue(trimmed);
-    if (structuredValue != null) return structuredValue;
-  }
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.substring(1, trimmed.length - 1);
-  }
+  final structuredValue = _parseStructuredScalar(trimmed);
+  if (structuredValue != null) return structuredValue;
+  final unquoted = _unquoteScalar(trimmed);
+  if (unquoted != null) return unquoted;
   final intValue = int.tryParse(trimmed);
   if (intValue != null) return intValue;
   final doubleValue = double.tryParse(trimmed);
   if (doubleValue != null) return doubleValue;
   return trimmed;
+}
+
+Object? _parseStructuredScalar(String trimmed) {
+  if (_isDelimited(trimmed, '{', '}') || _isDelimited(trimmed, '[', ']')) {
+    return _parseInlineStructuredValue(trimmed);
+  }
+  return null;
+}
+
+bool _isDelimited(String value, String start, String end) =>
+    value.startsWith(start) && value.endsWith(end);
+
+String? _unquoteScalar(String trimmed) {
+  if (!_isDelimited(trimmed, '"', '"') && !_isDelimited(trimmed, "'", "'")) {
+    return null;
+  }
+  return trimmed.substring(1, trimmed.length - 1);
 }
 
 Object? _parseInlineStructuredValue(String value) {
@@ -651,21 +682,37 @@ String _replaceFrontmatterValue(String markdown, String key, String value) {
 
 String _replaceSection(String markdown, String title, String content) {
   final normalizedContent = content.trim();
-  final header = '# $title';
-  final start = markdown.indexOf(header);
-  if (start != -1) {
-    final nextHeaderStart = markdown.indexOf('\n# ', start + header.length);
-    final prefix = markdown.substring(0, start);
-    final replacement = '# $title\n\n$normalizedContent';
-    if (nextHeaderStart == -1) {
-      return '$prefix$replacement';
-    }
-    final suffix = markdown.substring(nextHeaderStart + 1);
-    return '$prefix$replacement\n\n$suffix';
+  final start = markdown.indexOf('# $title');
+  if (start == -1) {
+    return _appendSection(markdown, title, normalizedContent);
   }
+  return _replaceExistingSection(markdown, title, normalizedContent, start);
+}
+
+String _appendSection(
+  String markdown,
+  String title,
+  String normalizedContent,
+) {
   final trimmed = markdown.trimRight();
   final separator = trimmed.isEmpty ? '' : '\n\n';
   return '$trimmed$separator# $title\n\n$normalizedContent\n';
+}
+
+String _replaceExistingSection(
+  String markdown,
+  String title,
+  String normalizedContent,
+  int start,
+) {
+  final nextHeaderStart = markdown.indexOf('\n# ', start + '# $title'.length);
+  final prefix = markdown.substring(0, start);
+  final replacement = '# $title\n\n$normalizedContent';
+  if (nextHeaderStart == -1) {
+    return '$prefix$replacement';
+  }
+  final suffix = markdown.substring(nextHeaderStart + 1);
+  return '$prefix$replacement\n\n$suffix';
 }
 
 List<Map<String, Object?>> _settingsStatusesJson(
@@ -1313,13 +1360,12 @@ IssueAttachment _parseAttachmentMetadataEntry(Map<Object?, Object?> entry) {
   final githubReleaseAssetName = entry['githubReleaseAssetName']
       ?.toString()
       .trim();
-  if (storageBackend == AttachmentStorageMode.githubReleases &&
-      ((githubReleaseTag ?? '').isEmpty ||
-          (githubReleaseAssetName ?? '').isEmpty)) {
-    throw TrackStateRepositoryException(
-      'GitHub Releases attachment metadata must include githubReleaseTag and githubReleaseAssetName: $entry',
-    );
-  }
+  _validateReleaseAttachmentMetadata(
+    storageBackend: storageBackend,
+    githubReleaseTag: githubReleaseTag,
+    githubReleaseAssetName: githubReleaseAssetName,
+    entry: entry,
+  );
   return IssueAttachment(
     id: id,
     name: name,
@@ -1328,28 +1374,42 @@ IssueAttachment _parseAttachmentMetadataEntry(Map<Object?, Object?> entry) {
           _mediaTypeForPath(name),
         ) ??
         _mediaTypeForPath(name),
-    sizeBytes: switch (entry['sizeBytes']) {
-      final num value => value.toInt(),
-      final String value => int.tryParse(value) ?? 0,
-      _ => 0,
-    },
+    sizeBytes: _parseAttachmentSizeBytes(entry['sizeBytes']),
     author: entry['author']?.toString() ?? 'unknown',
     createdAt: entry['createdAt']?.toString() ?? 'from repo',
     storagePath: storagePath,
     revisionOrOid: entry['revisionOrOid']?.toString() ?? '',
     storageBackend: storageBackend,
-    repositoryPath: (() {
-      final value = entry['repositoryPath']?.toString().trim() ?? '';
-      return value.isEmpty ? null : value;
-    })(),
-    githubReleaseTag: (githubReleaseTag == null || githubReleaseTag.isEmpty)
-        ? null
-        : githubReleaseTag,
-    githubReleaseAssetName:
-        (githubReleaseAssetName == null || githubReleaseAssetName.isEmpty)
-        ? null
-        : githubReleaseAssetName,
+    repositoryPath: _optionalMetadataValue(entry['repositoryPath']),
+    githubReleaseTag: _optionalMetadataValue(githubReleaseTag),
+    githubReleaseAssetName: _optionalMetadataValue(githubReleaseAssetName),
   );
+}
+
+void _validateReleaseAttachmentMetadata({
+  required AttachmentStorageMode storageBackend,
+  required String? githubReleaseTag,
+  required String? githubReleaseAssetName,
+  required Map<Object?, Object?> entry,
+}) {
+  if (storageBackend != AttachmentStorageMode.githubReleases) return;
+  if ((githubReleaseTag ?? '').isEmpty ||
+      (githubReleaseAssetName ?? '').isEmpty) {
+    throw TrackStateRepositoryException(
+      'GitHub Releases attachment metadata must include githubReleaseTag and githubReleaseAssetName: $entry',
+    );
+  }
+}
+
+int _parseAttachmentSizeBytes(Object? value) => switch (value) {
+  final num value => value.toInt(),
+  final String value => int.tryParse(value) ?? 0,
+  _ => 0,
+};
+
+String? _optionalMetadataValue(Object? value) {
+  final trimmed = value?.toString().trim() ?? '';
+  return trimmed.isEmpty ? null : trimmed;
 }
 
 int _sortAttachmentsNewestFirst(IssueAttachment left, IssueAttachment right) {

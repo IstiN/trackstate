@@ -179,47 +179,64 @@ class LocaleCodeEditorState extends State<LocaleCodeEditor> {
           },
         ),
         const SizedBox(height: 16),
-        SettingsEditorActions(
-          onSave: () async {
-            final selectedLocaleCode = _selectedLocaleCode;
-            if (selectedLocaleCode == null) {
-              return;
-            }
-            final navigator = Navigator.of(context);
-            final normalizedLocaleCode = selectedLocaleCode.trim();
-            final saved = await widget.onSaveLocale(normalizedLocaleCode);
-            if (!mounted || !saved) {
-              return;
-            }
-            navigator.pop(normalizedLocaleCode);
-          },
-        ),
+        SettingsEditorActions(onSave: () => _saveLocale(context)),
       ],
     );
+  }
+
+  Future<void> _saveLocale(BuildContext context) async {
+    final selectedLocaleCode = _selectedLocaleCode;
+    if (selectedLocaleCode == null) {
+      return;
+    }
+    await _saveNormalizedLocale(context, selectedLocaleCode.trim());
+  }
+
+  Future<void> _saveNormalizedLocale(
+    BuildContext context,
+    String localeCode,
+  ) async {
+    final navigator = Navigator.of(context);
+    final saved = await widget.onSaveLocale(localeCode);
+    if (!mounted || !saved) {
+      return;
+    }
+    navigator.pop(localeCode);
   }
 
   List<String> _buildAvailableLocaleCodes({
     required List<String> configuredLocales,
   }) {
     final configured = configuredLocales.map((locale) => locale.trim()).toSet();
-    final available = <String>{};
-    for (final locale in DateFormat.allLocalesWithSymbols()) {
-      final normalized = locale.replaceAll('_', '-').trim();
-      if (normalized.isEmpty ||
-          configured.contains(normalized) ||
-          !_supportedLocaleCodePattern.hasMatch(normalized)) {
-        continue;
-      }
-      available.add(normalized);
-    }
-    final preferred = <String>[
-      for (final locale in _preferredLocaleCodes)
-        if (available.remove(locale)) locale,
-    ];
+    final available = _selectableLocaleCodes(configured);
+    final preferred = _preferredLeadingLocales(available);
     final availableLocaleCodes = available.toList()..sort();
     availableLocaleCodes.insertAll(0, preferred);
     return availableLocaleCodes;
   }
+
+  Set<String> _selectableLocaleCodes(Set<String> configured) {
+    final available = <String>{};
+    for (final locale in DateFormat.allLocalesWithSymbols()) {
+      final normalized = locale.replaceAll('_', '-').trim();
+      if (_isSelectableLocaleCode(normalized, configured)) {
+        available.add(normalized);
+      }
+    }
+    return available;
+  }
+
+  bool _isSelectableLocaleCode(String normalized, Set<String> configured) {
+    if (normalized.isEmpty || configured.contains(normalized)) {
+      return false;
+    }
+    return _supportedLocaleCodePattern.hasMatch(normalized);
+  }
+
+  List<String> _preferredLeadingLocales(Set<String> available) => [
+    for (final locale in _preferredLocaleCodes)
+      if (available.remove(locale)) locale,
+  ];
 }
 
 class LocaleCatalogSection extends StatelessWidget {
@@ -730,30 +747,7 @@ class FieldEditorState extends State<FieldEditor> {
         const SizedBox(height: 12),
         SettingsTextField(label: l10n.name, controller: _nameController),
         const SizedBox(height: 12),
-        _isReserved
-            ? SettingsTextField(
-                label: l10n.catalogType,
-                initialValue: _type,
-                enabled: false,
-              )
-            : DropdownButtonFormField<String>(
-                icon: const TrackStateIcon(TrackStateIconGlyph.chevronDown),
-                initialValue: _type,
-                decoration: InputDecoration(labelText: l10n.catalogType),
-                items: const [
-                  DropdownMenuItem(value: 'string', child: Text('string')),
-                  DropdownMenuItem(value: 'markdown', child: Text('markdown')),
-                  DropdownMenuItem(value: 'option', child: Text('option')),
-                  DropdownMenuItem(value: 'user', child: Text('user')),
-                  DropdownMenuItem(value: 'array', child: Text('array')),
-                  DropdownMenuItem(value: 'number', child: Text('number')),
-                ],
-                onChanged: (value) {
-                  setState(() {
-                    _type = value ?? 'string';
-                  });
-                },
-              ),
+        _buildTypeSelector(l10n),
         const SizedBox(height: 12),
         CheckboxListTile(
           contentPadding: EdgeInsets.zero,
@@ -781,64 +775,102 @@ class FieldEditorState extends State<FieldEditor> {
           style: Theme.of(context).textTheme.labelLarge,
         ),
         const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final issueType in widget.issueTypes)
-              FilterChip(
-                label: Text(issueType.name),
-                selected: _applicableIssueTypeIds.contains(issueType.id),
-                onSelected: (selected) {
-                  setState(() {
-                    if (selected) {
-                      _applicableIssueTypeIds.add(issueType.id);
-                    } else {
-                      _applicableIssueTypeIds.remove(issueType.id);
-                    }
-                  });
-                },
-              ),
-          ],
-        ),
+        _buildIssueTypeChips(),
         const SizedBox(height: 16),
-        SettingsEditorActions(
-          onSave: () {
-            final normalizedId = normalizedEditorId(
-              _idController.text,
-              _nameController.text,
-            );
-            Navigator.of(context).pop(
-              TrackStateFieldDefinition(
-                id: normalizedId,
-                name: _nameController.text.trim(),
-                type: _type,
-                required: _required,
-                options: _type == 'option'
-                    ? _optionsController.text
-                          .split(',')
-                          .map((entry) => entry.trim())
-                          .where((entry) => entry.isNotEmpty)
-                          .map(
-                            (entry) => TrackStateFieldOption(
-                              id: normalizedEditorId('', entry),
-                              name: entry,
-                            ),
-                          )
-                          .toList(growable: false)
-                    : const [],
-                defaultValue: _defaultValueController.text.trim().isEmpty
-                    ? null
-                    : _defaultValueController.text.trim(),
-                applicableIssueTypeIds: _applicableIssueTypeIds.toList()
-                  ..sort(),
-                reserved:
-                    _isReserved || reservedFieldIds.contains(normalizedId),
-              ),
-            );
-          },
-        ),
+        SettingsEditorActions(onSave: () => _saveField(context)),
       ],
+    );
+  }
+
+  Widget _buildTypeSelector(AppLocalizations l10n) {
+    if (_isReserved) {
+      return SettingsTextField(
+        label: l10n.catalogType,
+        initialValue: _type,
+        enabled: false,
+      );
+    }
+    return DropdownButtonFormField<String>(
+      icon: const TrackStateIcon(TrackStateIconGlyph.chevronDown),
+      initialValue: _type,
+      decoration: InputDecoration(labelText: l10n.catalogType),
+      items: const [
+        DropdownMenuItem(value: 'string', child: Text('string')),
+        DropdownMenuItem(value: 'markdown', child: Text('markdown')),
+        DropdownMenuItem(value: 'option', child: Text('option')),
+        DropdownMenuItem(value: 'user', child: Text('user')),
+        DropdownMenuItem(value: 'array', child: Text('array')),
+        DropdownMenuItem(value: 'number', child: Text('number')),
+      ],
+      onChanged: (value) {
+        setState(() {
+          _type = value ?? 'string';
+        });
+      },
+    );
+  }
+
+  Widget _buildIssueTypeChips() {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        for (final issueType in widget.issueTypes)
+          FilterChip(
+            label: Text(issueType.name),
+            selected: _applicableIssueTypeIds.contains(issueType.id),
+            onSelected: (selected) {
+              setState(() {
+                if (selected) {
+                  _applicableIssueTypeIds.add(issueType.id);
+                } else {
+                  _applicableIssueTypeIds.remove(issueType.id);
+                }
+              });
+            },
+          ),
+      ],
+    );
+  }
+
+  List<TrackStateFieldOption> _fieldOptions() {
+    if (_type != 'option') {
+      return const [];
+    }
+    return _optionsController.text
+        .split(',')
+        .map((entry) => entry.trim())
+        .where((entry) => entry.isNotEmpty)
+        .map(
+          (entry) => TrackStateFieldOption(
+            id: normalizedEditorId('', entry),
+            name: entry,
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  String? _fieldDefaultValue() {
+    final value = _defaultValueController.text.trim();
+    return value.isEmpty ? null : value;
+  }
+
+  void _saveField(BuildContext context) {
+    final normalizedId = normalizedEditorId(
+      _idController.text,
+      _nameController.text,
+    );
+    Navigator.of(context).pop(
+      TrackStateFieldDefinition(
+        id: normalizedId,
+        name: _nameController.text.trim(),
+        type: _type,
+        required: _required,
+        options: _fieldOptions(),
+        defaultValue: _fieldDefaultValue(),
+        applicableIssueTypeIds: _applicableIssueTypeIds.toList()..sort(),
+        reserved: _isReserved || reservedFieldIds.contains(normalizedId),
+      ),
     );
   }
 }
@@ -1031,21 +1063,31 @@ class WorkflowTransitionEditorRowState
     );
   }
 
+  List<DropdownMenuItem<String>> _statusItems() {
+    final statuses = widget.statuses;
+    if (statuses.isEmpty) {
+      return const [DropdownMenuItem(value: 'todo', child: Text('todo'))];
+    }
+    return [
+      for (final status in statuses)
+        DropdownMenuItem(value: status.id, child: Text(status.name)),
+    ];
+  }
+
+  void _syncStatusSelection(List<DropdownMenuItem<String>> items) {
+    if (!items.any((item) => item.value == _fromStatusId)) {
+      _fromStatusId = items.first.value!;
+    }
+    if (!items.any((item) => item.value == _toStatusId)) {
+      _toStatusId = items.first.value!;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
-    final statusItems = widget.statuses.isEmpty
-        ? const [DropdownMenuItem(value: 'todo', child: Text('todo'))]
-        : [
-            for (final status in widget.statuses)
-              DropdownMenuItem(value: status.id, child: Text(status.name)),
-          ];
-    if (!statusItems.any((item) => item.value == _fromStatusId)) {
-      _fromStatusId = statusItems.first.value!;
-    }
-    if (!statusItems.any((item) => item.value == _toStatusId)) {
-      _toStatusId = statusItems.first.value!;
-    }
+    final statusItems = _statusItems();
+    _syncStatusSelection(statusItems);
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: Padding(

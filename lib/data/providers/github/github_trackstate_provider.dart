@@ -157,14 +157,27 @@ class GitHubTrackStateProvider
 
     // Skip /user for GitHub App installation tokens on web as well.
     if (_isGitHubAppInstallationToken(token)) {
-      startupAuthProbeDiagnostics.recordAuthProbeStart('/user');
-      startupAuthProbeDiagnostics.recordAuthProbeSuccess();
-      return Future<Map<String, Object?>>.value(<String, Object?>{
-        'login': 'trackstate-sm-bot[bot]',
-        'name': 'TrackState SM Bot',
-      });
+      return _sharedAppInstallationUserJson();
     }
 
+    final future = _startSharedWebUserProbe(probeKey: probeKey, token: token);
+    _sharedWebUserProbes[probeKey] = future;
+    return future;
+  }
+
+  Future<Map<String, Object?>> _sharedAppInstallationUserJson() {
+    startupAuthProbeDiagnostics.recordAuthProbeStart('/user');
+    startupAuthProbeDiagnostics.recordAuthProbeSuccess();
+    return Future<Map<String, Object?>>.value(<String, Object?>{
+      'login': 'trackstate-sm-bot[bot]',
+      'name': 'TrackState SM Bot',
+    });
+  }
+
+  Future<Map<String, Object?>> _startSharedWebUserProbe({
+    required String probeKey,
+    required String token,
+  }) {
     startupAuthProbeDiagnostics.recordAuthProbeStart('/user');
     late final Future<Map<String, Object?>> future;
     future =
@@ -193,7 +206,6 @@ class GitHubTrackStateProvider
           }
           Error.throwWithStackTrace(error, stackTrace);
         });
-    _sharedWebUserProbes[probeKey] = future;
     return future;
   }
 
@@ -231,20 +243,45 @@ class GitHubTrackStateProvider
               token: connection.token,
             )
             as Map<String, Object?>;
-    final items = searchJson['items'];
-    if (items is! List<Object?> || items.isEmpty) {
-      throw TrackStateProviderException('User was not found for email $email.');
-    }
-    final match = items.first;
-    if (match is! Map<String, Object?>) {
-      throw TrackStateProviderException('User was not found for email $email.');
-    }
+    return lookupUserByLogin(_loginFromEmailSearchResult(searchJson, email));
+  }
+
+  String _loginFromEmailSearchResult(
+    Map<String, Object?> searchJson,
+    String email,
+  ) {
+    final match = _emailSearchMatch(searchJson, email);
     final login = match['login']?.toString().trim() ?? '';
     if (login.isEmpty) {
-      throw TrackStateProviderException('User was not found for email $email.');
+      _emailUserNotFound(email);
     }
-    return lookupUserByLogin(login);
+    return login;
   }
+
+  Map<String, Object?> _emailSearchMatch(
+    Map<String, Object?> searchJson,
+    String email,
+  ) {
+    final match = _emailSearchItems(searchJson, email).first;
+    if (match is! Map<String, Object?>) {
+      _emailUserNotFound(email);
+    }
+    return match;
+  }
+
+  List<Object?> _emailSearchItems(
+    Map<String, Object?> searchJson,
+    String email,
+  ) {
+    final items = searchJson['items'];
+    if (items is! List<Object?> || items.isEmpty) {
+      _emailUserNotFound(email);
+    }
+    return items;
+  }
+
+  Never _emailUserNotFound(String email) =>
+      throw TrackStateProviderException('User was not found for email $email.');
 
   @override
   Future<List<HostedRepositoryReference>> listAccessibleRepositories() async {
@@ -758,17 +795,21 @@ class GitHubTrackStateProvider
     }
     final paths = <String>{};
     for (final entry in files.whereType<Map<String, Object?>>()) {
-      final filename = entry['filename']?.toString().trim() ?? '';
-      if (filename.isNotEmpty) {
-        paths.add(filename);
-      }
-      final previousFilename =
-          entry['previous_filename']?.toString().trim() ?? '';
-      if (previousFilename.isNotEmpty) {
-        paths.add(previousFilename);
-      }
+      _addChangedPathsFromEntry(paths, entry);
     }
     return paths;
+  }
+
+  void _addChangedPathsFromEntry(Set<String> paths, Map<String, Object?> entry) {
+    final filename = entry['filename']?.toString().trim() ?? '';
+    if (filename.isNotEmpty) {
+      paths.add(filename);
+    }
+    final previousFilename =
+        entry['previous_filename']?.toString().trim() ?? '';
+    if (previousFilename.isNotEmpty) {
+      paths.add(previousFilename);
+    }
   }
 
   HostedSnapshotReloadDirective? _readHostedSnapshotReloadDirective(
@@ -990,8 +1031,8 @@ class GitHubTrackStateProvider
             as List<Object?>;
     final commits = <RepositoryHistoryCommit>[];
     for (final entry in commitsJson.whereType<Map<String, Object?>>()) {
-      final sha = entry['sha']?.toString();
-      if (sha == null || sha.isEmpty) {
+      final sha = _commitShaFromJson(entry);
+      if (sha == null) {
         continue;
       }
       final detail =
@@ -1028,6 +1069,14 @@ class GitHubTrackStateProvider
       );
     }
     return commits;
+  }
+
+  String? _commitShaFromJson(Map<String, Object?> entry) {
+    final sha = entry['sha']?.toString();
+    if (sha == null || sha.isEmpty) {
+      return null;
+    }
+    return sha;
   }
 
   Future<bool> _isLfsTracked(String path, {required String ref}) async {
