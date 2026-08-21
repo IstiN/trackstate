@@ -711,8 +711,6 @@ class _WorkspaceSwitcherSheetState extends State<_WorkspaceSwitcherSheet> {
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final colors = context.ts;
-    final activeWorkspaceId = widget.workspaces.activeWorkspaceId;
-    final selectedWorkspaceId = _selectedWorkspaceId ?? activeWorkspaceId;
     final activeSummary = _activeWorkspaceSummary(
       l10n,
       widget.viewModel,
@@ -774,199 +772,14 @@ class _WorkspaceSwitcherSheetState extends State<_WorkspaceSwitcherSheet> {
               style: Theme.of(context).textTheme.titleSmall,
             ),
             const SizedBox(height: 8),
-            if (!widget.workspaces.hasProfiles)
-              Text(
-                l10n.workspaceSwitcherEmptyState,
-                style: Theme.of(
-                  context,
-                ).textTheme.bodySmall?.copyWith(color: colors.muted),
-              )
-            else
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 280),
-                child: SingleChildScrollView(
-                  child: Column(
-                    children: [
-                      for (
-                        var index = 0;
-                        index < widget.workspaces.profiles.length;
-                        index += 1
-                      ) ...[
-                        Builder(
-                          builder: (context) {
-                            final workspace = widget.workspaces.profiles[index];
-                            final workspaceId = workspace.id;
-                            final isSelected =
-                                workspaceId == selectedWorkspaceId;
-                            final isUnavailableLocal =
-                                workspace.isLocal &&
-                                widget.localWorkspaceAvailability[workspaceId] ==
-                                    false;
-                            final hasLocalHostedAccess =
-                                _hasStoredOrLiveLocalHostedAccess(
-                                  widget.viewModel,
-                                  authenticatedWorkspaceIds:
-                                      widget.authenticatedWorkspaceIds,
-                                  workspaceId: workspaceId,
-                                );
-                            final showLocalHostedAccessAction =
-                                workspace.isLocal &&
-                                widget.viewModel.usesLocalPersistence;
-                            final isHostedNeedsSignIn = workspace.isHosted &&
-                                !widget.authenticatedWorkspaceIds
-                                    .contains(workspaceId);
-                            return _WorkspaceSwitcherRow(
-                              key: ValueKey('workspace-$workspaceId'),
-                              workspace: workspace,
-                              isActive: isSelected,
-                              stateLabel: _workspaceStateLabel(
-                                l10n,
-                                widget.viewModel,
-                                workspace,
-                                activeWorkspaceId: activeWorkspaceId,
-                                authenticatedWorkspaceIds:
-                                    widget.authenticatedWorkspaceIds,
-                                hostedWorkspaceAccessModes:
-                                    widget.hostedWorkspaceAccessModes,
-                                localWorkspaceAvailability:
-                                    widget.localWorkspaceAvailability,
-                              ),
-                              focusOrderBase: index * 3.0 + 1,
-                              primaryActionLabel: isUnavailableLocal
-                                  ? l10n.retry
-                                  : isHostedNeedsSignIn
-                                  ? l10n.connectGitHub
-                                  : showLocalHostedAccessAction
-                                  ? (hasLocalHostedAccess
-                                        ? l10n.manageGitHubAccess
-                                        : l10n.connectGitHub)
-                                  : null,
-                              primaryActionSemanticLabel: isUnavailableLocal
-                                  ? '${l10n.retry}: ${workspace.displayName}'
-                                  : isHostedNeedsSignIn
-                                  ? '${l10n.connectGitHub}: ${workspace.displayName}'
-                                  : null,
-                              onPrimaryAction: isUnavailableLocal
-                                  ? () =>
-                                        widget.onRetryUnavailableLocalWorkspace(
-                                          workspace,
-                                        )
-                                  : isHostedNeedsSignIn
-                                  ? () => _showRepositoryAccessDialog(
-                                      context,
-                                      widget.viewModel,
-                                    )
-                                  : showLocalHostedAccessAction
-                                  ? () => _showRepositoryAccessDialog(
-                                      context,
-                                      widget.viewModel,
-                                      allowLocalGitHubConnection: true,
-                                      hasLocalHostedAccess:
-                                          hasLocalHostedAccess,
-                                    )
-                                  : null,
-                              showOpenAction:
-                                  workspaceId != activeWorkspaceId &&
-                                  !isUnavailableLocal,
-                              onSelect: isUnavailableLocal
-                                  ? null
-                                  : () => _selectSavedWorkspace(workspace),
-                              onOpen:
-                                  workspaceId == activeWorkspaceId ||
-                                      isUnavailableLocal
-                                  ? null
-                                  : () => widget.onSelectWorkspace(workspace),
-                              onDelete: () =>
-                                  widget.onDeleteWorkspace(workspace),
-                              onMoveWorkspaceSelection:
-                                  widget.onMoveWorkspaceSelection,
-                              onSelectFirstWorkspace:
-                                  widget.onSelectFirstWorkspace,
-                              onSelectLastWorkspace:
-                                  widget.onSelectLastWorkspace,
-                              onSummaryFocusRequesterChanged: (requestFocus) {
-                                if (requestFocus == null) {
-                                  _workspaceRowFocusRequesters.remove(
-                                    workspaceId,
-                                  );
-                                  return;
-                                }
-                                _workspaceRowFocusRequesters[workspaceId] =
-                                    requestFocus;
-                              },
-                            );
-                          },
-                        ),
-                        if (index != widget.workspaces.profiles.length - 1)
-                          const SizedBox(height: 8),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
+            _buildWorkspaceList(context, l10n, colors),
             const SizedBox(height: 16),
             Text(
               l10n.addWorkspace,
               style: Theme.of(context).textTheme.titleSmall,
             ),
             const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: FocusTraversalOrder(
-                    order: NumericFocusOrder(addWorkspaceOrderBase),
-                    child: _WorkspaceSwitcherExplicitControlSemantics(
-                      label: l10n.workspaceTargetTypeHosted,
-                      identifier: workspaceSwitcherTargetTypeHostedFocusId,
-                      child: browser_focusable_control.BrowserFocusableControl(
-                        label: l10n.workspaceTargetTypeHosted,
-                        onPressed: () => setState(
-                          () => _targetType = WorkspaceProfileTargetType.hosted,
-                        ),
-                        focusTargetId: workspaceSwitcherTargetTypeHostedFocusId,
-                        panelId: browserWorkspaceSwitcherSemanticsIdentifier,
-                        child: _SettingsProviderButton(
-                          label: l10n.workspaceTargetTypeHosted,
-                          selected:
-                              _targetType == WorkspaceProfileTargetType.hosted,
-                          onPressed: () => setState(
-                            () =>
-                                _targetType = WorkspaceProfileTargetType.hosted,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: FocusTraversalOrder(
-                    order: NumericFocusOrder(addWorkspaceOrderBase + 1),
-                    child: _WorkspaceSwitcherExplicitControlSemantics(
-                      label: l10n.workspaceTargetTypeLocal,
-                      identifier: workspaceSwitcherTargetTypeLocalFocusId,
-                      child: browser_focusable_control.BrowserFocusableControl(
-                        label: l10n.workspaceTargetTypeLocal,
-                        onPressed: () => setState(
-                          () => _targetType = WorkspaceProfileTargetType.local,
-                        ),
-                        focusTargetId: workspaceSwitcherTargetTypeLocalFocusId,
-                        panelId: browserWorkspaceSwitcherSemanticsIdentifier,
-                        child: _SettingsProviderButton(
-                          label: l10n.workspaceTargetTypeLocal,
-                          selected:
-                              _targetType == WorkspaceProfileTargetType.local,
-                          onPressed: () => setState(
-                            () =>
-                                _targetType = WorkspaceProfileTargetType.local,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+            _buildTargetTypeSelector(l10n, addWorkspaceOrderBase),
             const SizedBox(height: 12),
             FocusTraversalOrder(
               order: NumericFocusOrder(addWorkspaceOrderBase + 2),
@@ -986,71 +799,327 @@ class _WorkspaceSwitcherSheetState extends State<_WorkspaceSwitcherSheet> {
               ),
             ),
             const SizedBox(height: 16),
-            Align(
-              alignment: Alignment.centerRight,
-              child: FocusTraversalOrder(
-                order: NumericFocusOrder(addWorkspaceOrderBase + 4),
-                child: _WorkspaceSwitcherExplicitControlSemantics(
-                  label: l10n.workspaceSaveAndSwitch,
-                  enabled: _canSaveWorkspace || _hasPendingWorkspaceSwitch,
-                  identifier: workspaceSwitcherSaveFocusId,
-                  child: browser_focusable_control.BrowserFocusableControl(
-                    label: l10n.workspaceSaveAndSwitch,
-                    onPressed: _canSaveWorkspace
-                        ? _saveWorkspace
-                        : _hasPendingWorkspaceSwitch
-                        ? _saveAndSwitchSelectedWorkspace
-                        : null,
-                    focusTargetId: workspaceSwitcherSaveFocusId,
-                    panelId: browserWorkspaceSwitcherSemanticsIdentifier,
-                    focusableWhenDisabled: true,
-                    child: FilledButton(
-                      key: const ValueKey('workspace-add-button'),
-                      onPressed: _canSaveWorkspace
-                          ? _saveWorkspace
-                          : _hasPendingWorkspaceSwitch
-                          ? _saveAndSwitchSelectedWorkspace
-                          : null,
-                      style: ButtonStyle(
-                        backgroundColor: WidgetStateProperty.resolveWith((
-                          states,
-                        ) {
-                          if (states.contains(WidgetState.disabled)) {
-                            return colors.surfaceAlt;
-                          }
-                          return colors.primary;
-                        }),
-                        foregroundColor: WidgetStateProperty.resolveWith((
-                          states,
-                        ) {
-                          if (states.contains(WidgetState.disabled)) {
-                            return colors.muted;
-                          }
-                          return Theme.of(context).colorScheme.onPrimary;
-                        }),
-                        side: WidgetStateProperty.resolveWith((states) {
-                          if (states.contains(WidgetState.disabled)) {
-                            return BorderSide(color: colors.border);
-                          }
-                          if (states.contains(WidgetState.focused)) {
-                            return BorderSide(
-                              color: Theme.of(context).colorScheme.onPrimary,
-                              width: 2,
-                            );
-                          }
-                          return BorderSide(color: colors.primary);
-                        }),
-                      ),
-                      child: Text(l10n.workspaceSaveAndSwitch),
-                    ),
-                  ),
-                ),
-              ),
+            _buildSaveButton(
+              context,
+              l10n,
+              colors,
+              addWorkspaceOrderBase + 4,
             ),
           ],
         ),
       ),
     );
+  }
+
+  Widget _buildWorkspaceList(
+    BuildContext context,
+    AppLocalizations l10n,
+    TrackStateColors colors,
+  ) {
+    if (!widget.workspaces.hasProfiles) {
+      return Text(
+        l10n.workspaceSwitcherEmptyState,
+        style: Theme.of(
+          context,
+        ).textTheme.bodySmall?.copyWith(color: colors.muted),
+      );
+    }
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 280),
+      child: SingleChildScrollView(
+        child: Column(
+          children: [
+            for (
+              var index = 0;
+              index < widget.workspaces.profiles.length;
+              index += 1
+            ) ...[
+              Builder(
+                builder: (context) => _buildWorkspaceRow(context, l10n, index),
+              ),
+              if (index != widget.workspaces.profiles.length - 1)
+                const SizedBox(height: 8),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWorkspaceRow(
+    BuildContext context,
+    AppLocalizations l10n,
+    int index,
+  ) {
+    final workspace = widget.workspaces.profiles[index];
+    final workspaceId = workspace.id;
+    final activeWorkspaceId = widget.workspaces.activeWorkspaceId;
+    final selectedWorkspaceId = _selectedWorkspaceId ?? activeWorkspaceId;
+    final isSelected = workspaceId == selectedWorkspaceId;
+    final isUnavailableLocal =
+        workspace.isLocal &&
+        widget.localWorkspaceAvailability[workspaceId] == false;
+    final hasLocalHostedAccess = _hasStoredOrLiveLocalHostedAccess(
+      widget.viewModel,
+      authenticatedWorkspaceIds: widget.authenticatedWorkspaceIds,
+      workspaceId: workspaceId,
+    );
+    final showLocalHostedAccessAction =
+        workspace.isLocal && widget.viewModel.usesLocalPersistence;
+    final isHostedNeedsSignIn =
+        workspace.isHosted &&
+        !widget.authenticatedWorkspaceIds.contains(workspaceId);
+    return _WorkspaceSwitcherRow(
+      key: ValueKey('workspace-$workspaceId'),
+      workspace: workspace,
+      isActive: isSelected,
+      stateLabel: _workspaceStateLabel(
+        l10n,
+        widget.viewModel,
+        workspace,
+        activeWorkspaceId: activeWorkspaceId,
+        authenticatedWorkspaceIds: widget.authenticatedWorkspaceIds,
+        hostedWorkspaceAccessModes: widget.hostedWorkspaceAccessModes,
+        localWorkspaceAvailability: widget.localWorkspaceAvailability,
+      ),
+      focusOrderBase: index * 3.0 + 1,
+      primaryActionLabel: _primaryActionLabel(
+        l10n,
+        isUnavailableLocal: isUnavailableLocal,
+        isHostedNeedsSignIn: isHostedNeedsSignIn,
+        showLocalHostedAccessAction: showLocalHostedAccessAction,
+        hasLocalHostedAccess: hasLocalHostedAccess,
+      ),
+      primaryActionSemanticLabel: _primaryActionSemanticLabel(
+        l10n,
+        workspace,
+        isUnavailableLocal: isUnavailableLocal,
+        isHostedNeedsSignIn: isHostedNeedsSignIn,
+      ),
+      onPrimaryAction: _primaryActionHandler(
+        context,
+        workspace,
+        isUnavailableLocal: isUnavailableLocal,
+        isHostedNeedsSignIn: isHostedNeedsSignIn,
+        showLocalHostedAccessAction: showLocalHostedAccessAction,
+        hasLocalHostedAccess: hasLocalHostedAccess,
+      ),
+      showOpenAction: workspaceId != activeWorkspaceId && !isUnavailableLocal,
+      onSelect: isUnavailableLocal
+          ? null
+          : () => _selectSavedWorkspace(workspace),
+      onOpen: workspaceId == activeWorkspaceId || isUnavailableLocal
+          ? null
+          : () => widget.onSelectWorkspace(workspace),
+      onDelete: () => widget.onDeleteWorkspace(workspace),
+      onMoveWorkspaceSelection: widget.onMoveWorkspaceSelection,
+      onSelectFirstWorkspace: widget.onSelectFirstWorkspace,
+      onSelectLastWorkspace: widget.onSelectLastWorkspace,
+      onSummaryFocusRequesterChanged: (requestFocus) =>
+          _handleSummaryFocusRequesterChanged(workspaceId, requestFocus),
+    );
+  }
+
+  void _handleSummaryFocusRequesterChanged(
+    String workspaceId,
+    VoidCallback? requestFocus,
+  ) {
+    if (requestFocus == null) {
+      _workspaceRowFocusRequesters.remove(workspaceId);
+      return;
+    }
+    _workspaceRowFocusRequesters[workspaceId] = requestFocus;
+  }
+
+  String? _primaryActionLabel(
+    AppLocalizations l10n, {
+    required bool isUnavailableLocal,
+    required bool isHostedNeedsSignIn,
+    required bool showLocalHostedAccessAction,
+    required bool hasLocalHostedAccess,
+  }) {
+    if (isUnavailableLocal) {
+      return l10n.retry;
+    }
+    if (isHostedNeedsSignIn) {
+      return l10n.connectGitHub;
+    }
+    if (!showLocalHostedAccessAction) {
+      return null;
+    }
+    return hasLocalHostedAccess ? l10n.manageGitHubAccess : l10n.connectGitHub;
+  }
+
+  String? _primaryActionSemanticLabel(
+    AppLocalizations l10n,
+    WorkspaceProfile workspace, {
+    required bool isUnavailableLocal,
+    required bool isHostedNeedsSignIn,
+  }) {
+    if (isUnavailableLocal) {
+      return '${l10n.retry}: ${workspace.displayName}';
+    }
+    if (isHostedNeedsSignIn) {
+      return '${l10n.connectGitHub}: ${workspace.displayName}';
+    }
+    return null;
+  }
+
+  VoidCallback? _primaryActionHandler(
+    BuildContext context,
+    WorkspaceProfile workspace, {
+    required bool isUnavailableLocal,
+    required bool isHostedNeedsSignIn,
+    required bool showLocalHostedAccessAction,
+    required bool hasLocalHostedAccess,
+  }) {
+    if (isUnavailableLocal) {
+      return () => widget.onRetryUnavailableLocalWorkspace(workspace);
+    }
+    if (isHostedNeedsSignIn) {
+      return () => _showRepositoryAccessDialog(context, widget.viewModel);
+    }
+    if (!showLocalHostedAccessAction) {
+      return null;
+    }
+    return () => _showRepositoryAccessDialog(
+      context,
+      widget.viewModel,
+      allowLocalGitHubConnection: true,
+      hasLocalHostedAccess: hasLocalHostedAccess,
+    );
+  }
+
+  Widget _buildTargetTypeSelector(
+    AppLocalizations l10n,
+    double addWorkspaceOrderBase,
+  ) {
+    return Row(
+      children: [
+        Expanded(
+          child: _buildTargetTypeOption(
+            label: l10n.workspaceTargetTypeHosted,
+            focusId: workspaceSwitcherTargetTypeHostedFocusId,
+            order: addWorkspaceOrderBase,
+            selected: _targetType == WorkspaceProfileTargetType.hosted,
+            onPressed: _selectHostedTargetType,
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: _buildTargetTypeOption(
+            label: l10n.workspaceTargetTypeLocal,
+            focusId: workspaceSwitcherTargetTypeLocalFocusId,
+            order: addWorkspaceOrderBase + 1,
+            selected: _targetType == WorkspaceProfileTargetType.local,
+            onPressed: _selectLocalTargetType,
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _selectHostedTargetType() {
+    setState(() => _targetType = WorkspaceProfileTargetType.hosted);
+  }
+
+  void _selectLocalTargetType() {
+    setState(() => _targetType = WorkspaceProfileTargetType.local);
+  }
+
+  Widget _buildTargetTypeOption({
+    required String label,
+    required String focusId,
+    required double order,
+    required bool selected,
+    required VoidCallback onPressed,
+  }) {
+    return FocusTraversalOrder(
+      order: NumericFocusOrder(order),
+      child: _WorkspaceSwitcherExplicitControlSemantics(
+        label: label,
+        identifier: focusId,
+        child: browser_focusable_control.BrowserFocusableControl(
+          label: label,
+          onPressed: onPressed,
+          focusTargetId: focusId,
+          panelId: browserWorkspaceSwitcherSemanticsIdentifier,
+          child: _SettingsProviderButton(
+            label: label,
+            selected: selected,
+            onPressed: onPressed,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSaveButton(
+    BuildContext context,
+    AppLocalizations l10n,
+    TrackStateColors colors,
+    double order,
+  ) {
+    final onPressed = _saveAndSwitchOnPressed;
+    return Align(
+      alignment: Alignment.centerRight,
+      child: FocusTraversalOrder(
+        order: NumericFocusOrder(order),
+        child: _WorkspaceSwitcherExplicitControlSemantics(
+          label: l10n.workspaceSaveAndSwitch,
+          enabled: _canSaveWorkspace || _hasPendingWorkspaceSwitch,
+          identifier: workspaceSwitcherSaveFocusId,
+          child: browser_focusable_control.BrowserFocusableControl(
+            label: l10n.workspaceSaveAndSwitch,
+            onPressed: onPressed,
+            focusTargetId: workspaceSwitcherSaveFocusId,
+            panelId: browserWorkspaceSwitcherSemanticsIdentifier,
+            focusableWhenDisabled: true,
+            child: FilledButton(
+              key: const ValueKey('workspace-add-button'),
+              onPressed: onPressed,
+              style: ButtonStyle(
+                backgroundColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.disabled)) {
+                    return colors.surfaceAlt;
+                  }
+                  return colors.primary;
+                }),
+                foregroundColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.disabled)) {
+                    return colors.muted;
+                  }
+                  return Theme.of(context).colorScheme.onPrimary;
+                }),
+                side: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.disabled)) {
+                    return BorderSide(color: colors.border);
+                  }
+                  if (states.contains(WidgetState.focused)) {
+                    return BorderSide(
+                      color: Theme.of(context).colorScheme.onPrimary,
+                      width: 2,
+                    );
+                  }
+                  return BorderSide(color: colors.primary);
+                }),
+              ),
+              child: Text(l10n.workspaceSaveAndSwitch),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  VoidCallback? get _saveAndSwitchOnPressed {
+    if (_canSaveWorkspace) {
+      return _saveWorkspace;
+    }
+    if (_hasPendingWorkspaceSwitch) {
+      return _saveAndSwitchSelectedWorkspace;
+    }
+    return null;
   }
 }
 
@@ -1172,20 +1241,74 @@ class _WorkspaceSwitcherRowState extends State<_WorkspaceSwitcherRow> {
     final workspace = widget.workspace;
     final isActive = widget.isActive;
     final stateLabel = widget.stateLabel;
-    final focusOrderBase = widget.focusOrderBase;
     final onSelect = widget.onSelect;
-    final onOpen = widget.onOpen;
-    final onDelete = widget.onDelete;
-    final primaryActionLabel = widget.primaryActionLabel;
-    final primaryActionSemanticLabel =
-        widget.primaryActionSemanticLabel ?? primaryActionLabel;
-    final onPrimaryAction = widget.onPrimaryAction;
     final typeLabel = workspace.isHosted
         ? l10n.workspaceTargetTypeHosted
         : l10n.workspaceTargetTypeLocal;
     final detailText = workspace.defaultBranch == workspace.writeBranch
         ? '${workspace.target} • ${l10n.branch}: ${workspace.defaultBranch}'
         : '${workspace.target} • ${l10n.branch}: ${workspace.defaultBranch} • ${l10n.writeBranch}: ${workspace.writeBranch}';
+    final browserSummaryLabel =
+        '${workspace.displayName}, $typeLabel, $stateLabel, $detailText';
+    final rowSemanticsIdentifier =
+        browserWorkspaceSwitcherRowSemanticsIdentifier(workspace.id);
+    final summaryContent = _buildSummaryControl(
+      colors: colors,
+      typeLabel: typeLabel,
+      stateLabel: stateLabel,
+      detailText: detailText,
+      browserSummaryLabel: browserSummaryLabel,
+      rowSemanticsIdentifier: rowSemanticsIdentifier,
+    );
+    final rowContent = Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isActive ? colors.primarySoft : colors.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: isActive ? colors.primary : colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          summaryContent,
+          const SizedBox(height: 12),
+          _buildActionButtons(l10n, rowSemanticsIdentifier),
+          if (kIsWeb)
+            _buildBrowserSemanticsSummary(
+              l10n,
+              browserSummaryLabel: browserSummaryLabel,
+              openActionLabel:
+                  '${l10n.openWorkspace}: ${workspace.displayName}',
+              deleteActionLabel: '${l10n.delete}: ${workspace.displayName}',
+            ),
+        ],
+      ),
+    );
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      identifier: kIsWeb ? rowSemanticsIdentifier : null,
+      selected: isActive,
+      child: onSelect == null
+          ? rowContent
+          : GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onSelect,
+              child: rowContent,
+            ),
+    );
+  }
+
+  Widget _buildSummaryControl({
+    required TrackStateColors colors,
+    required String typeLabel,
+    required String stateLabel,
+    required String detailText,
+    required String browserSummaryLabel,
+    required String rowSemanticsIdentifier,
+  }) {
+    final isActive = widget.isActive;
+    final onSelect = widget.onSelect;
     final browserSummaryActivatesSelection =
         shouldActivateBrowserWorkspaceSwitcherRowSummary(
           isWeb: kIsWeb,
@@ -1193,11 +1316,70 @@ class _WorkspaceSwitcherRowState extends State<_WorkspaceSwitcherRow> {
           showOpenAction: widget.showOpenAction,
           hasSelectionAction: onSelect != null,
         );
-    final browserSummaryLabel =
-        '${workspace.displayName}, $typeLabel, $stateLabel, $detailText';
-    final rowSemanticsIdentifier =
-        browserWorkspaceSwitcherRowSemanticsIdentifier(workspace.id);
-    final summaryButton = SizedBox(
+    final summaryButton = _buildSummaryButton(
+      colors: colors,
+      typeLabel: typeLabel,
+      stateLabel: stateLabel,
+      detailText: detailText,
+    );
+    final summaryControl =
+        kIsWeb && onSelect != null
+        ? browser_focusable_control.BrowserFocusableControl(
+            label: browserSummaryLabel,
+            onPressed: browserSummaryActivatesSelection ? onSelect : null,
+            focusTargetId: rowSemanticsIdentifier,
+            panelId: browserWorkspaceSwitcherSemanticsIdentifier,
+            rowId: rowSemanticsIdentifier,
+            selectedRow: isActive,
+            tabIndex: isActive ? 0 : -1,
+            child: summaryButton,
+          )
+        : Semantics(
+            container: true,
+            button: isActive,
+            enabled: true,
+            focusable: isActive,
+            focused: isActive,
+            selected: isActive,
+            identifier: rowSemanticsIdentifier,
+            label: browserSummaryLabel,
+            child: ExcludeSemantics(child: summaryButton),
+          );
+    final interactiveSummaryControl = onSelect == null
+        ? summaryControl
+        : GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onSelect,
+            child: summaryControl,
+          );
+    return kIsWeb
+        ? Stack(
+            children: [
+              interactiveSummaryControl,
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: _WorkspaceSwitcherRowBadgeSemanticsOverlay(
+                    typeLabel: typeLabel,
+                    stateLabel: stateLabel,
+                    active: isActive,
+                  ),
+                ),
+              ),
+            ],
+          )
+        : interactiveSummaryControl;
+  }
+
+  Widget _buildSummaryButton({
+    required TrackStateColors colors,
+    required String typeLabel,
+    required String stateLabel,
+    required String detailText,
+  }) {
+    final workspace = widget.workspace;
+    final isActive = widget.isActive;
+    final onSelect = widget.onSelect;
+    return SizedBox(
       width: double.infinity,
       child: CallbackShortcuts(
         bindings: <ShortcutActivator, VoidCallback>{
@@ -1263,171 +1445,118 @@ class _WorkspaceSwitcherRowState extends State<_WorkspaceSwitcherRow> {
         ),
       ),
     );
-    final shouldUseBrowserFocusableSummaryControl = kIsWeb && onSelect != null;
-    final summaryControl = shouldUseBrowserFocusableSummaryControl
-        ? browser_focusable_control.BrowserFocusableControl(
-            label: browserSummaryLabel,
-            onPressed: browserSummaryActivatesSelection ? onSelect : null,
-            focusTargetId: rowSemanticsIdentifier,
-            panelId: browserWorkspaceSwitcherSemanticsIdentifier,
-            rowId: rowSemanticsIdentifier,
-            selectedRow: isActive,
-            tabIndex: isActive ? 0 : -1,
-            child: summaryButton,
+  }
+
+  Widget _buildActionButtons(
+    AppLocalizations l10n,
+    String rowSemanticsIdentifier,
+  ) {
+    final workspace = widget.workspace;
+    final isActive = widget.isActive;
+    final onOpen = widget.onOpen;
+    final onDelete = widget.onDelete;
+    final primaryActionLabel = widget.primaryActionLabel;
+    final onPrimaryAction = widget.onPrimaryAction;
+    final primaryActionSemanticLabel =
+        widget.primaryActionSemanticLabel ?? primaryActionLabel;
+    final focusOrderBase = widget.focusOrderBase;
+    return Wrap(
+      alignment: WrapAlignment.end,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        if (isActive)
+          Text(
+            l10n.activeWorkspace,
+            style: Theme.of(context).textTheme.labelMedium,
           )
-        : Semantics(
-            container: true,
-            button: isActive,
-            enabled: true,
-            focusable: isActive,
-            focused: isActive,
-            selected: isActive,
-            identifier: rowSemanticsIdentifier,
-            label:
-                '${workspace.displayName}, $typeLabel, $stateLabel, $detailText',
-            child: ExcludeSemantics(child: summaryButton),
-          );
-    final interactiveSummaryControl = onSelect == null
-        ? summaryControl
-        : GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onSelect,
-            child: summaryControl,
-          );
-    final summaryContent = kIsWeb
-        ? Stack(
-            children: [
-              interactiveSummaryControl,
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: _WorkspaceSwitcherRowBadgeSemanticsOverlay(
-                    typeLabel: typeLabel,
-                    stateLabel: stateLabel,
-                    active: isActive,
-                  ),
-                ),
+        else if (widget.showOpenAction)
+          FocusTraversalOrder(
+            order: NumericFocusOrder(focusOrderBase),
+            child: _WorkspaceSwitcherActionButton(
+              buttonKey: ValueKey('workspace-open-${workspace.id}'),
+              label: l10n.openWorkspace,
+              semanticsLabel:
+                  '${l10n.openWorkspace}: ${workspace.displayName}',
+              onPressed: onOpen,
+              rowId: rowSemanticsIdentifier,
+              focusTargetId: workspaceSwitcherActionFocusId(
+                workspace.id,
+                'open',
               ),
-            ],
-          )
-        : interactiveSummaryControl;
-    final rowContent = Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: isActive ? colors.primarySoft : colors.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: isActive ? colors.primary : colors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          summaryContent,
-          const SizedBox(height: 12),
-          Wrap(
-            alignment: WrapAlignment.end,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (isActive)
-                Text(
-                  l10n.activeWorkspace,
-                  style: Theme.of(context).textTheme.labelMedium,
-                )
-              else if (widget.showOpenAction)
-                FocusTraversalOrder(
-                  order: NumericFocusOrder(focusOrderBase),
-                  child: _WorkspaceSwitcherActionButton(
-                    buttonKey: ValueKey('workspace-open-${workspace.id}'),
-                    label: l10n.openWorkspace,
-                    semanticsLabel:
-                        '${l10n.openWorkspace}: ${workspace.displayName}',
-                    onPressed: onOpen,
-                    rowId: rowSemanticsIdentifier,
-                    focusTargetId: workspaceSwitcherActionFocusId(
-                      workspace.id,
-                      'open',
-                    ),
-                  ),
-                ),
-              if (primaryActionLabel != null && onPrimaryAction != null)
-                FocusTraversalOrder(
-                  order: NumericFocusOrder(
-                    focusOrderBase + (widget.showOpenAction ? 1 : 0),
-                  ),
-                  child: _WorkspaceSwitcherActionButton(
-                    buttonKey: ValueKey(
-                      'workspace-primary-action-${workspace.id}',
-                    ),
-                    label: primaryActionLabel,
-                    semanticsLabel: primaryActionSemanticLabel!,
-                    onPressed: onPrimaryAction,
-                    rowId: rowSemanticsIdentifier,
-                    focusTargetId: workspaceSwitcherActionFocusId(
-                      workspace.id,
-                      'primary',
-                    ),
-                  ),
-                ),
-              if (!isActive)
-                FocusTraversalOrder(
-                  order: NumericFocusOrder(
-                    focusOrderBase +
-                        (widget.showOpenAction ? 1 : 0) +
-                        ((primaryActionLabel != null && onPrimaryAction != null)
-                            ? 1
-                            : 0),
-                  ),
-                  child: _WorkspaceSwitcherActionButton(
-                    buttonKey: ValueKey('workspace-delete-${workspace.id}'),
-                    label: l10n.delete,
-                    semanticsLabel: '${l10n.delete}: ${workspace.displayName}',
-                    onPressed: onDelete,
-                    destructive: true,
-                    rowId: rowSemanticsIdentifier,
-                    focusTargetId: workspaceSwitcherActionFocusId(
-                      workspace.id,
-                      'delete',
-                    ),
-                  ),
-                ),
-            ],
+            ),
           ),
-          if (kIsWeb)
-            Opacity(
-              opacity: 0,
-              alwaysIncludeSemantics: true,
-              child: IgnorePointer(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(browserSummaryLabel),
-                    if (primaryActionSemanticLabel != null)
-                      Text(primaryActionSemanticLabel),
-                    if (widget.showOpenAction && onOpen != null)
-                      Text('${l10n.openWorkspace}: ${workspace.displayName}'),
-                    if (!isActive)
-                      Text('${l10n.delete}: ${workspace.displayName}'),
-                  ],
-                ),
+        if (primaryActionLabel != null && onPrimaryAction != null)
+          FocusTraversalOrder(
+            order: NumericFocusOrder(focusOrderBase + _openActionOrderOffset),
+            child: _WorkspaceSwitcherActionButton(
+              buttonKey: ValueKey(
+                'workspace-primary-action-${workspace.id}',
+              ),
+              label: primaryActionLabel,
+              semanticsLabel: primaryActionSemanticLabel!,
+              onPressed: onPrimaryAction,
+              rowId: rowSemanticsIdentifier,
+              focusTargetId: workspaceSwitcherActionFocusId(
+                workspace.id,
+                'primary',
               ),
             ),
-        ],
-      ),
-    );
-    return Semantics(
-      container: true,
-      explicitChildNodes: true,
-      identifier: kIsWeb
-          ? browserWorkspaceSwitcherRowSemanticsIdentifier(workspace.id)
-          : null,
-      selected: isActive,
-      child: onSelect == null
-          ? rowContent
-          : GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onSelect,
-              child: rowContent,
+          ),
+        if (!isActive)
+          FocusTraversalOrder(
+            order: NumericFocusOrder(
+              focusOrderBase + _openActionOrderOffset + _primaryActionOrderOffset,
             ),
+            child: _WorkspaceSwitcherActionButton(
+              buttonKey: ValueKey('workspace-delete-${workspace.id}'),
+              label: l10n.delete,
+              semanticsLabel: '${l10n.delete}: ${workspace.displayName}',
+              onPressed: onDelete,
+              destructive: true,
+              rowId: rowSemanticsIdentifier,
+              focusTargetId: workspaceSwitcherActionFocusId(
+                workspace.id,
+                'delete',
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  double get _openActionOrderOffset => widget.showOpenAction ? 1 : 0;
+
+  double get _primaryActionOrderOffset =>
+      (widget.primaryActionLabel != null && widget.onPrimaryAction != null)
+      ? 1
+      : 0;
+
+  Widget _buildBrowserSemanticsSummary(
+    AppLocalizations l10n, {
+    required String browserSummaryLabel,
+    required String openActionLabel,
+    required String deleteActionLabel,
+  }) {
+    final primaryActionSemanticLabel =
+        widget.primaryActionSemanticLabel ?? widget.primaryActionLabel;
+    return Opacity(
+      opacity: 0,
+      alwaysIncludeSemantics: true,
+      child: IgnorePointer(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(browserSummaryLabel),
+            if (primaryActionSemanticLabel != null)
+              Text(primaryActionSemanticLabel),
+            if (widget.showOpenAction && widget.onOpen != null)
+              Text(openActionLabel),
+            if (!widget.isActive) Text(deleteActionLabel),
+          ],
+        ),
+      ),
     );
   }
 }

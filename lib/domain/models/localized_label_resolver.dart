@@ -25,49 +25,52 @@ mixin LocalizedLabelResolver {
   }) {
     final requestedLocale = locale?.trim();
     if (requestedLocale != null && requestedLocale.isNotEmpty) {
-      final requestedLabel = localizedLabels[requestedLocale]?.trim();
-      if (requestedLabel != null && requestedLabel.isNotEmpty) {
-        return LocalizedLabelResolution(
-          displayName: requestedLabel,
-          usedFallback: false,
-          requestedLocale: requestedLocale,
-        );
-      }
-      final fallbackLocale = defaultLocale?.trim();
-      final fallbackLabel = fallbackLocale == null || fallbackLocale.isEmpty
-          ? null
-          : localizedLabels[fallbackLocale]?.trim();
-      if (fallbackLocale != null &&
-          fallbackLocale.isNotEmpty &&
-          fallbackLocale != requestedLocale &&
-          fallbackLabel != null &&
-          fallbackLabel.isNotEmpty) {
-        return LocalizedLabelResolution(
-          displayName: fallbackLabel,
-          usedFallback: true,
-          requestedLocale: requestedLocale,
-          fallbackLocale: fallbackLocale,
-        );
-      }
+      return _resolveWithRequested(requestedLocale, defaultLocale);
+    }
+    final fallbackLocale = defaultLocale?.trim();
+    return LocalizedLabelResolution(
+      displayName: _labelFor(fallbackLocale) ?? name,
+      usedFallback: false,
+      requestedLocale: fallbackLocale,
+    );
+  }
+
+  LocalizedLabelResolution _resolveWithRequested(
+    String requestedLocale,
+    String? defaultLocale,
+  ) {
+    final requestedLabel = _labelFor(requestedLocale);
+    if (requestedLabel != null) {
       return LocalizedLabelResolution(
-        displayName: name,
+        displayName: requestedLabel,
+        usedFallback: false,
+        requestedLocale: requestedLocale,
+      );
+    }
+    final fallbackLocale = defaultLocale?.trim();
+    final fallbackLabel = _labelFor(fallbackLocale);
+    if (fallbackLabel != null && fallbackLocale != requestedLocale) {
+      return LocalizedLabelResolution(
+        displayName: fallbackLabel,
         usedFallback: true,
         requestedLocale: requestedLocale,
         fallbackLocale: fallbackLocale,
       );
     }
-
-    final fallbackLocale = defaultLocale?.trim();
-    final defaultLabel = fallbackLocale == null || fallbackLocale.isEmpty
-        ? null
-        : localizedLabels[fallbackLocale]?.trim();
     return LocalizedLabelResolution(
-      displayName: defaultLabel == null || defaultLabel.isEmpty
-          ? name
-          : defaultLabel,
-      usedFallback: false,
-      requestedLocale: fallbackLocale,
+      displayName: name,
+      usedFallback: true,
+      requestedLocale: requestedLocale,
+      fallbackLocale: fallbackLocale,
     );
+  }
+
+  String? _labelFor(String? locale) {
+    if (locale == null || locale.isEmpty) {
+      return null;
+    }
+    final label = localizedLabels[locale]?.trim();
+    return label == null || label.isEmpty ? null : label;
   }
 }
 

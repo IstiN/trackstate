@@ -478,20 +478,22 @@ class SharedPreferencesWorkspaceProfileService
       return false;
     }
     for (var index = 0; index < left.profiles.length; index += 1) {
-      final leftProfile = left.profiles[index];
-      final rightProfile = right.profiles[index];
-      if (leftProfile.id != rightProfile.id ||
-          leftProfile.displayName != rightProfile.displayName ||
-          leftProfile.targetType != rightProfile.targetType ||
-          leftProfile.target != rightProfile.target ||
-          leftProfile.defaultBranch != rightProfile.defaultBranch ||
-          leftProfile.writeBranch != rightProfile.writeBranch ||
-          leftProfile.customDisplayName != rightProfile.customDisplayName ||
-          leftProfile.lastOpenedAt != rightProfile.lastOpenedAt) {
+      if (!_profilesEqual(left.profiles[index], right.profiles[index])) {
         return false;
       }
     }
     return true;
+  }
+
+  static bool _profilesEqual(WorkspaceProfile left, WorkspaceProfile right) {
+    return left.id == right.id &&
+        left.displayName == right.displayName &&
+        left.targetType == right.targetType &&
+        left.target == right.target &&
+        left.defaultBranch == right.defaultBranch &&
+        left.writeBranch == right.writeBranch &&
+        left.customDisplayName == right.customDisplayName &&
+        left.lastOpenedAt == right.lastOpenedAt;
   }
 }
 

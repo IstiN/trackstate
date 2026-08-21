@@ -215,14 +215,13 @@ class _TopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
-    final colors = context.ts;
     final workspaceSummary = _activeWorkspaceSummary(
       l10n,
       viewModel,
       workspaces,
       localWorkspaceAvailability,
     );
-    final openCreateIssue = viewModel.isSaving
+    final VoidCallback? openCreateIssue = viewModel.isSaving
         ? null
         : () => onOpenCreateIssue(
             CreateIssuePrefill(originSection: viewModel.section),
@@ -237,464 +236,672 @@ class _TopBar extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.fromLTRB(compact ? 12 : 8, 12, 12, 6),
       child: LayoutBuilder(
-        builder: (context, constraints) {
-          Widget orderedControl(double order, Widget child) {
-            return FocusTraversalOrder(
-              order: NumericFocusOrder(order),
-              child: child,
-            );
-          }
+        builder: (context, constraints) => _TopBarHeader(
+          viewModel: viewModel,
+          l10n: l10n,
+          workspaceSummary: workspaceSummary,
+          openCreateIssue: openCreateIssue,
+          openWorkspaceOnboarding: openWorkspaceOnboarding,
+          openWorkspaceSwitcher: openWorkspaceSwitcher,
+          isDesktopWorkspaceSwitcherVisible: isDesktopWorkspaceSwitcherVisible,
+          workspaceSwitcherTriggerKey: workspaceSwitcherTriggerKey,
+          workspaceSwitcherTriggerFocusNode: workspaceSwitcherTriggerFocusNode,
+          desktopSearchFocusNode: desktopSearchFocusNode,
+          desktopSettingsFocusNode: desktopSettingsFocusNode,
+          onMoveWorkspaceSelection: onMoveWorkspaceSelection,
+          onFocusActiveWorkspaceSwitcherRow: onFocusActiveWorkspaceSwitcherRow,
+          canOpenWorkspaceOnboarding: canOpenWorkspaceOnboarding,
+          compact: compact,
+          maxWidth: constraints.maxWidth,
+        ),
+      ),
+    );
+  }
+}
 
-          final showHostedConnectAction =
-              !viewModel.usesLocalPersistence &&
-              viewModel.hostedRepositoryAccessMode ==
-                  HostedRepositoryAccessMode.disconnected &&
-              (viewModel.exposesHostedAccessGates ||
-                  viewModel.isInitialSearchLoading ||
-                  viewModel.hasStartupRecovery);
-          final condensedDesktop =
-              !compact &&
-              constraints.maxWidth < (canOpenWorkspaceOnboarding ? 1380 : 1240);
-          final iconOnlyActions =
-              compact ||
-              constraints.maxWidth < (canOpenWorkspaceOnboarding ? 1180 : 1040);
-          final actionGap = iconOnlyActions ? 8.0 : 12.0;
-          final createIssueOrder = compact
-              ? 2.0
-              : showHostedConnectAction
-              ? 10.5
-              : 1.0;
-          final addWorkspaceOrder = compact ? 3.0 : 1.5;
-          final workspaceSwitcherOrder = compact ? 5.0 : 7.0;
-          final searchOrder = compact ? 2.0 : 8.0;
-          final themeToggleOrder = compact ? null : 9.0;
-          final syncPillOrder = compact ? null : 10.0;
-          final openHostedRepositoryAccess =
-              viewModel.isSaving || !showHostedConnectAction
-              ? null
-              : () => _showRepositoryAccessDialog(context, viewModel);
-          final desktopWorkspaceSwitcherBindings =
-              <ShortcutActivator, VoidCallback>{
-                if (!kIsWeb)
-                  const SingleActivator(LogicalKeyboardKey.tab): () =>
-                      desktopSearchFocusNode.requestFocus(),
-                if (!kIsWeb)
-                  const SingleActivator(
-                    LogicalKeyboardKey.tab,
-                    shift: true,
-                  ): () =>
-                      desktopSettingsFocusNode.requestFocus(),
-              };
-          if (isDesktopWorkspaceSwitcherVisible) {
-            desktopWorkspaceSwitcherBindings
-                .addAll(<ShortcutActivator, VoidCallback>{
-                  if (kIsWeb)
-                    const SingleActivator(LogicalKeyboardKey.tab):
-                        onFocusActiveWorkspaceSwitcherRow,
-                  const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
-                      onMoveWorkspaceSelection(1),
-                  const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
-                      onMoveWorkspaceSelection(-1),
-                });
-          }
-          Widget buildPrimaryHeaderActions() {
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(width: actionGap),
-                if (iconOnlyActions)
-                  orderedControl(
-                    createIssueOrder,
-                    IconButtonSurface(
-                      label: l10n.createIssue,
-                      glyph: TrackStateIconGlyph.plus,
-                      onPressed: openCreateIssue,
-                      semanticsSortOrder: createIssueOrder,
-                      semanticsIdentifier:
-                          browserDesktopCreateIssueSemanticsIdentifier,
-                      size: compact ? null : _desktopTopBarControlHeight,
-                    ),
-                  )
-                else
-                  orderedControl(
-                    createIssueOrder,
-                    PrimaryButton(
-                      label: l10n.createIssue,
-                      icon: TrackStateIconGlyph.plus,
-                      onPressed: openCreateIssue,
-                      height: _desktopTopBarControlHeight,
-                      semanticsSortOrder: createIssueOrder,
-                      semanticsIdentifier:
-                          browserDesktopCreateIssueSemanticsIdentifier,
-                    ),
-                  ),
-                if (canOpenWorkspaceOnboarding) ...[
-                  const SizedBox(width: 8),
-                  if (iconOnlyActions)
-                    orderedControl(
-                      addWorkspaceOrder,
-                      IconButtonSurface(
-                        label: l10n.addWorkspace,
-                        glyph: TrackStateIconGlyph.repository,
-                        onPressed: openWorkspaceOnboarding,
-                        semanticsSortOrder: addWorkspaceOrder,
-                        semanticsIdentifier:
-                            browserDesktopAddWorkspaceSemanticsIdentifier,
-                        size: compact ? null : _desktopTopBarControlHeight,
-                      ),
-                    )
-                  else
-                    orderedControl(
-                      addWorkspaceOrder,
-                      SecondaryButton(
-                        label: l10n.addWorkspace,
-                        icon: TrackStateIconGlyph.repository,
-                        onPressed: openWorkspaceOnboarding,
-                        height: _desktopTopBarControlHeight,
-                        semanticsSortOrder: addWorkspaceOrder,
-                        semanticsIdentifier:
-                            browserDesktopAddWorkspaceSemanticsIdentifier,
-                      ),
-                    ),
-                ],
-                if (!compact) ...[
-                  const SizedBox(width: 8),
-                  orderedControl(
-                    workspaceSwitcherOrder,
-                    TapRegion(
-                      groupId: desktopWorkspaceSwitcherTapRegionGroupId,
-                      child: SizedBox(
-                        key: workspaceSwitcherTriggerKey,
-                        child: CallbackShortcuts(
-                          bindings: desktopWorkspaceSwitcherBindings,
-                          child: KeyedSubtree(
-                            key: const ValueKey('workspace-switcher-trigger'),
-                            child: condensedDesktop
-                                ? _WorkspaceSwitcherTriggerButton(
-                                    summary: workspaceSummary,
-                                    compact: false,
-                                    condensed: true,
-                                    expanded: isDesktopWorkspaceSwitcherVisible,
-                                    onPressed: openWorkspaceSwitcher,
-                                    semanticsSortOrder: workspaceSwitcherOrder,
-                                    semanticsIdentifier:
-                                        browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
-                                    controlsNodes: const {
-                                      browserWorkspaceSwitcherSemanticsIdentifier,
-                                    },
-                                    focusNode:
-                                        workspaceSwitcherTriggerFocusNode,
-                                  )
-                                : browser_focusable_control.BrowserFocusableControl(
-                                    label: workspaceSummary.semanticLabel,
-                                    onPressed: openWorkspaceSwitcher,
-                                    focusTargetId:
-                                        browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
-                                    panelId:
-                                        browserWorkspaceSwitcherSemanticsIdentifier,
-                                    controlsId:
-                                        browserWorkspaceSwitcherSemanticsIdentifier,
-                                    expanded: isDesktopWorkspaceSwitcherVisible,
-                                    child: PrimaryButton(
-                                      label: workspaceSummary.textLabel,
-                                      semanticLabel:
-                                          workspaceSummary.semanticLabel,
-                                      icon: workspaceSummary.icon,
-                                      expanded:
-                                          isDesktopWorkspaceSwitcherVisible,
-                                      onPressed: openWorkspaceSwitcher,
-                                      height: _desktopTopBarControlHeight,
-                                      semanticsSortOrder:
-                                          workspaceSwitcherOrder,
-                                      semanticsIdentifier:
-                                          browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
-                                      controlsNodes: const {
-                                        browserWorkspaceSwitcherSemanticsIdentifier,
-                                      },
-                                      focusNode:
-                                          workspaceSwitcherTriggerFocusNode,
-                                    ),
-                                  ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            );
-          }
+Widget _orderedControl(double order, Widget child) {
+  return FocusTraversalOrder(order: NumericFocusOrder(order), child: child);
+}
 
-          Widget buildTrailingHeaderActions() {
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const SizedBox(width: 8),
-                orderedControl(
-                  themeToggleOrder ?? searchOrder + 1,
-                  IconButtonSurface(
-                    label: viewModel.themePreference == ThemePreference.dark
-                        ? l10n.lightTheme
-                        : l10n.darkTheme,
-                    glyph: viewModel.themePreference == ThemePreference.dark
-                        ? TrackStateIconGlyph.sun
-                        : TrackStateIconGlyph.moon,
-                    onPressed: viewModel.toggleTheme,
-                    size: compact ? null : _desktopTopBarControlHeight,
-                    semanticsSortOrder: themeToggleOrder,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                ExcludeFocus(
-                  child: Semantics(
-                    container: true,
-                    label: _profileDisplayName(viewModel),
-                    child: ExcludeSemantics(
-                      child: SizedBox(
-                        height: compact ? null : _desktopTopBarControlHeight,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          children: [
-                            if (_hasVisibleProfileIdentity(viewModel) &&
-                                !compact &&
-                                !condensedDesktop) ...[
-                              ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 180,
-                                ),
-                                child: Align(
-                                  alignment: Alignment.centerRight,
-                                  child: Text(
-                                    _profileDisplayName(viewModel),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelLarge
-                                        ?.copyWith(
-                                          color: colors.text,
-                                          fontWeight: FontWeight.w600,
-                                          height: 1,
-                                        ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            CircleAvatar(
-                              radius: compact ? 18 : _desktopTopBarAvatarRadius,
-                              backgroundColor: colors.primarySoft,
-                              child: Text(
-                                _profileInitials(l10n, viewModel),
-                                style: TextStyle(
-                                  color: colors.text,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: compact ? null : 12,
-                                  height: 1,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            );
-          }
+class _TopBarHeader extends StatelessWidget {
+  const _TopBarHeader({
+    required this.viewModel,
+    required this.l10n,
+    required this.workspaceSummary,
+    required this.openCreateIssue,
+    required this.openWorkspaceOnboarding,
+    required this.openWorkspaceSwitcher,
+    required this.isDesktopWorkspaceSwitcherVisible,
+    required this.workspaceSwitcherTriggerKey,
+    required this.workspaceSwitcherTriggerFocusNode,
+    required this.desktopSearchFocusNode,
+    required this.desktopSettingsFocusNode,
+    required this.onMoveWorkspaceSelection,
+    required this.onFocusActiveWorkspaceSwitcherRow,
+    required this.canOpenWorkspaceOnboarding,
+    required this.compact,
+    required this.maxWidth,
+  });
 
-          if (compact) {
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    TrackStateIcon(
-                      TrackStateIconGlyph.logo,
-                      color: colors.secondary,
-                      size: 32,
-                      semanticLabel: l10n.appTitle,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        l10n.appTitle,
-                        style: Theme.of(context).textTheme.titleMedium,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    IconButtonSurface(
-                      label: _workspaceSyncLabel(l10n, viewModel),
-                      glyph: TrackStateIconGlyph.sync,
-                      onPressed: () =>
-                          viewModel.selectSection(TrackerSection.settings),
-                      size: _desktopTopBarControlHeight,
-                    ),
-                    buildPrimaryHeaderActions(),
-                    buildTrailingHeaderActions(),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                orderedControl(
-                  workspaceSwitcherOrder,
-                  TapRegion(
-                    groupId: desktopWorkspaceSwitcherTapRegionGroupId,
-                    child: KeyedSubtree(
-                      key: const ValueKey('workspace-switcher-trigger'),
-                      child: _WorkspaceSwitcherTriggerButton(
-                        summary: workspaceSummary,
-                        compact: true,
-                        condensed: false,
-                        onPressed: openWorkspaceSwitcher,
-                        semanticsSortOrder: workspaceSwitcherOrder,
-                        semanticsIdentifier:
-                            browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
-                        controlsNodes: const {
-                          browserWorkspaceSwitcherSemanticsIdentifier,
-                        },
-                        focusNode: workspaceSwitcherTriggerFocusNode,
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            );
-          }
+  final TrackerViewModel viewModel;
+  final AppLocalizations l10n;
+  final _WorkspaceDisplaySummary workspaceSummary;
+  final VoidCallback? openCreateIssue;
+  final VoidCallback? openWorkspaceOnboarding;
+  final VoidCallback? openWorkspaceSwitcher;
+  final bool isDesktopWorkspaceSwitcherVisible;
+  final GlobalKey workspaceSwitcherTriggerKey;
+  final FocusNode workspaceSwitcherTriggerFocusNode;
+  final FocusNode desktopSearchFocusNode;
+  final FocusNode desktopSettingsFocusNode;
+  final ValueChanged<int> onMoveWorkspaceSelection;
+  final VoidCallback onFocusActiveWorkspaceSwitcherRow;
+  final bool canOpenWorkspaceOnboarding;
+  final bool compact;
+  final double maxWidth;
 
-          return browser_header_controls_flex_container.BrowserHeaderControlsFlexContainer(
-            semanticsIdentifier:
-                browserDesktopHeaderControlsSemanticsIdentifier,
-            child: Semantics(
-              container: true,
-              explicitChildNodes: true,
-              identifier: browserDesktopHeaderControlsSemanticsIdentifier,
-              child: Row(
-                children: [
-                  if (showHostedConnectAction)
-                    orderedControl(
-                      syncPillOrder ?? searchOrder + 1,
-                      SecondaryButton(
-                        label: l10n.connectGitHub,
-                        icon: TrackStateIconGlyph.repository,
-                        onPressed: openHostedRepositoryAccess,
-                        height: _desktopTopBarControlHeight,
-                        semanticsSortOrder: syncPillOrder ?? searchOrder + 1,
-                      ),
-                    )
-                  else
-                    orderedControl(
-                      syncPillOrder ?? searchOrder + 1,
-                      _SyncPill(
-                        label: _workspaceSyncLabel(l10n, viewModel),
-                        semanticLabel: _workspaceSyncSemanticLabel(
-                          l10n,
-                          viewModel,
-                        ),
-                        tone: _workspaceSyncTone(viewModel),
-                        height: _desktopTopBarControlHeight,
-                        onPressed: () =>
-                            viewModel.selectSection(TrackerSection.settings),
-                        semanticsSortOrder: syncPillOrder,
-                      ),
-                    ),
-                  const SizedBox(width: 12),
-                  buildPrimaryHeaderActions(),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: SizedBox(
-                      height: _desktopTopBarControlHeight,
-                      child: orderedControl(
-                        searchOrder,
-                        CallbackShortcuts(
-                          bindings: !kIsWeb
-                              ? <ShortcutActivator, VoidCallback>{
-                                  const SingleActivator(
-                                    LogicalKeyboardKey.tab,
-                                    shift: true,
-                                  ): () => workspaceSwitcherTriggerFocusNode
-                                      .requestFocus(),
-                                }
-                              : const <ShortcutActivator, VoidCallback>{},
-                          child: Builder(
-                            builder: (context) {
-                              final desktopSearchField = TextField(
-                                focusNode: desktopSearchFocusNode,
-                                controller: TextEditingController(
-                                  text: viewModel.jql,
-                                ),
-                                onSubmitted: viewModel.updateQuery,
-                                maxLines: 1,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.bodyMedium?.copyWith(height: 1),
-                                textAlignVertical: TextAlignVertical.center,
-                                decoration: InputDecoration(
-                                  isDense: true,
-                                  isCollapsed: true,
-                                  constraints: const BoxConstraints.tightFor(
-                                    height: _desktopTopBarControlHeight,
-                                  ),
-                                  contentPadding: const EdgeInsets.only(
-                                    right: 10,
-                                  ),
-                                  prefixIcon: Padding(
-                                    padding: const EdgeInsets.all(8),
-                                    child: TrackStateIcon(
-                                      TrackStateIconGlyph.search,
-                                      color: colors.muted,
-                                      size: desktopTopBarIconSize,
-                                      semanticLabel: l10n.searchIssues,
-                                    ),
-                                  ),
-                                  prefixIconConstraints:
-                                      const BoxConstraints.tightFor(
-                                        width: _desktopTopBarControlHeight,
-                                        height: _desktopTopBarControlHeight,
-                                      ),
-                                  hintText: l10n.jqlPlaceholder,
-                                  hintStyle: Theme.of(context)
-                                      .textTheme
-                                      .bodyMedium
-                                      ?.copyWith(
-                                        color: colors.muted,
-                                        height: 1,
-                                      ),
-                                ),
-                              );
-                              if (kIsWeb) {
-                                return Semantics(
-                                  identifier:
-                                      browserDesktopSearchInputSemanticsIdentifier,
-                                  label: l10n.searchIssues,
-                                  textField: true,
-                                  child: desktopSearchField,
-                                );
-                              }
-                              return Semantics(
-                                focusable: true,
-                                identifier:
-                                    browserDesktopSearchInputSemanticsIdentifier,
-                                label: l10n.searchIssues,
-                                sortKey: OrdinalSortKey(searchOrder),
-                                textField: true,
-                                child: desktopSearchField,
-                              );
-                            },
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  buildTrailingHeaderActions(),
-                ],
+  @override
+  Widget build(BuildContext context) {
+    if (compact) {
+      return _compactHeader(context);
+    }
+    return _desktopHeader(context);
+  }
+
+  Widget _compactHeader(BuildContext context) {
+    final colors = context.ts;
+    // Compact focus orders collapse to the compact branch of each ternary
+    // in the original implementation.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            TrackStateIcon(
+              TrackStateIconGlyph.logo,
+              color: colors.secondary,
+              size: 32,
+              semanticLabel: l10n.appTitle,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                l10n.appTitle,
+                style: Theme.of(context).textTheme.titleMedium,
+                overflow: TextOverflow.ellipsis,
               ),
             ),
+            const SizedBox(width: 8),
+            IconButtonSurface(
+              label: _workspaceSyncLabel(l10n, viewModel),
+              glyph: TrackStateIconGlyph.sync,
+              onPressed: () =>
+                  viewModel.selectSection(TrackerSection.settings),
+              size: _desktopTopBarControlHeight,
+            ),
+            _TopBarPrimaryActions(
+              l10n: l10n,
+              compact: true,
+              iconOnlyActions: true,
+              createIssueOrder: 2.0,
+              addWorkspaceOrder: 3.0,
+              canOpenWorkspaceOnboarding: canOpenWorkspaceOnboarding,
+              openCreateIssue: openCreateIssue,
+              openWorkspaceOnboarding: openWorkspaceOnboarding,
+            ),
+            _TopBarTrailingActions(
+              l10n: l10n,
+              viewModel: viewModel,
+              compact: true,
+              condensedDesktop: false,
+              searchOrder: 2.0,
+              themeToggleOrder: null,
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        _orderedControl(
+          5.0,
+          TapRegion(
+            groupId: desktopWorkspaceSwitcherTapRegionGroupId,
+            child: KeyedSubtree(
+              key: const ValueKey('workspace-switcher-trigger'),
+              child: _WorkspaceSwitcherTriggerButton(
+                summary: workspaceSummary,
+                compact: true,
+                condensed: false,
+                onPressed: openWorkspaceSwitcher,
+                semanticsSortOrder: 5.0,
+                semanticsIdentifier:
+                    browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
+                controlsNodes: const {
+                  browserWorkspaceSwitcherSemanticsIdentifier,
+                },
+                focusNode: workspaceSwitcherTriggerFocusNode,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _desktopHeader(BuildContext context) {
+    // Desktop focus orders collapse to the non-compact branch of each
+    // ternary in the original implementation.
+    final openHostedRepositoryAccess =
+        viewModel.isSaving || !_showHostedConnectAction
+        ? null
+        : () => _showRepositoryAccessDialog(context, viewModel);
+    final workspaceSwitcherTrigger = _TopBarWorkspaceSwitcherTrigger(
+      summary: workspaceSummary,
+      onPressed: openWorkspaceSwitcher,
+      expanded: isDesktopWorkspaceSwitcherVisible,
+      triggerKey: workspaceSwitcherTriggerKey,
+      focusNode: workspaceSwitcherTriggerFocusNode,
+      bindings: _desktopWorkspaceSwitcherBindings(),
+      condensed: _condensedDesktop,
+    );
+    return browser_header_controls_flex_container.BrowserHeaderControlsFlexContainer(
+      semanticsIdentifier:
+          browserDesktopHeaderControlsSemanticsIdentifier,
+      child: Semantics(
+        container: true,
+        explicitChildNodes: true,
+        identifier: browserDesktopHeaderControlsSemanticsIdentifier,
+        child: Row(
+          children: [
+            if (_showHostedConnectAction)
+              _orderedControl(
+                10.0,
+                SecondaryButton(
+                  label: l10n.connectGitHub,
+                  icon: TrackStateIconGlyph.repository,
+                  onPressed: openHostedRepositoryAccess,
+                  height: _desktopTopBarControlHeight,
+                  semanticsSortOrder: 10.0,
+                ),
+              )
+            else
+              _orderedControl(
+                10.0,
+                _SyncPill(
+                  label: _workspaceSyncLabel(l10n, viewModel),
+                  semanticLabel: _workspaceSyncSemanticLabel(
+                    l10n,
+                    viewModel,
+                  ),
+                  tone: _workspaceSyncTone(viewModel),
+                  height: _desktopTopBarControlHeight,
+                  onPressed: () =>
+                      viewModel.selectSection(TrackerSection.settings),
+                  semanticsSortOrder: 10.0,
+                ),
+              ),
+            const SizedBox(width: 12),
+            _TopBarPrimaryActions(
+              l10n: l10n,
+              compact: false,
+              iconOnlyActions: _iconOnlyActions,
+              createIssueOrder: _showHostedConnectAction ? 10.5 : 1.0,
+              addWorkspaceOrder: 1.5,
+              canOpenWorkspaceOnboarding: canOpenWorkspaceOnboarding,
+              openCreateIssue: openCreateIssue,
+              openWorkspaceOnboarding: openWorkspaceOnboarding,
+              workspaceSwitcherTrigger: workspaceSwitcherTrigger,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: SizedBox(
+                height: _desktopTopBarControlHeight,
+                child: _orderedControl(
+                  8.0,
+                  _TopBarSearchField(
+                    l10n: l10n,
+                    viewModel: viewModel,
+                    searchFocusNode: desktopSearchFocusNode,
+                    shiftFocusNode: workspaceSwitcherTriggerFocusNode,
+                  ),
+                ),
+              ),
+            ),
+            _TopBarTrailingActions(
+              l10n: l10n,
+              viewModel: viewModel,
+              compact: false,
+              condensedDesktop: _condensedDesktop,
+              searchOrder: 8.0,
+              themeToggleOrder: 9.0,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  bool get _showHostedConnectAction =>
+      !viewModel.usesLocalPersistence &&
+      viewModel.hostedRepositoryAccessMode ==
+          HostedRepositoryAccessMode.disconnected &&
+      (viewModel.exposesHostedAccessGates ||
+          viewModel.isInitialSearchLoading ||
+          viewModel.hasStartupRecovery);
+
+  bool get _condensedDesktop =>
+      maxWidth < (canOpenWorkspaceOnboarding ? 1380 : 1240);
+
+  bool get _iconOnlyActions =>
+      maxWidth < (canOpenWorkspaceOnboarding ? 1180 : 1040);
+
+  Map<ShortcutActivator, VoidCallback> _desktopWorkspaceSwitcherBindings() {
+    final bindings = <ShortcutActivator, VoidCallback>{
+      if (!kIsWeb)
+        const SingleActivator(LogicalKeyboardKey.tab): () =>
+            desktopSearchFocusNode.requestFocus(),
+      if (!kIsWeb)
+        const SingleActivator(
+          LogicalKeyboardKey.tab,
+          shift: true,
+        ): () => desktopSettingsFocusNode.requestFocus(),
+    };
+    if (isDesktopWorkspaceSwitcherVisible) {
+      bindings.addAll(<ShortcutActivator, VoidCallback>{
+        if (kIsWeb)
+          const SingleActivator(LogicalKeyboardKey.tab):
+              onFocusActiveWorkspaceSwitcherRow,
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+            onMoveWorkspaceSelection(1),
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+            onMoveWorkspaceSelection(-1),
+      });
+    }
+    return bindings;
+  }
+}
+
+class _TopBarPrimaryActions extends StatelessWidget {
+  const _TopBarPrimaryActions({
+    required this.l10n,
+    required this.compact,
+    required this.iconOnlyActions,
+    required this.createIssueOrder,
+    required this.addWorkspaceOrder,
+    required this.canOpenWorkspaceOnboarding,
+    required this.openCreateIssue,
+    required this.openWorkspaceOnboarding,
+    this.workspaceSwitcherTrigger,
+  });
+
+  final AppLocalizations l10n;
+  final bool compact;
+  final bool iconOnlyActions;
+  final double createIssueOrder;
+  final double addWorkspaceOrder;
+  final bool canOpenWorkspaceOnboarding;
+  final VoidCallback? openCreateIssue;
+  final VoidCallback? openWorkspaceOnboarding;
+  final Widget? workspaceSwitcherTrigger;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(width: iconOnlyActions ? 8.0 : 12.0),
+        if (iconOnlyActions)
+          _orderedControl(
+            createIssueOrder,
+            IconButtonSurface(
+              label: l10n.createIssue,
+              glyph: TrackStateIconGlyph.plus,
+              onPressed: openCreateIssue,
+              semanticsSortOrder: createIssueOrder,
+              semanticsIdentifier:
+                  browserDesktopCreateIssueSemanticsIdentifier,
+              size: compact ? null : _desktopTopBarControlHeight,
+            ),
+          )
+        else
+          _orderedControl(
+            createIssueOrder,
+            PrimaryButton(
+              label: l10n.createIssue,
+              icon: TrackStateIconGlyph.plus,
+              onPressed: openCreateIssue,
+              height: _desktopTopBarControlHeight,
+              semanticsSortOrder: createIssueOrder,
+              semanticsIdentifier:
+                  browserDesktopCreateIssueSemanticsIdentifier,
+            ),
+          ),
+        if (canOpenWorkspaceOnboarding) ...[
+          const SizedBox(width: 8),
+          if (iconOnlyActions)
+            _orderedControl(
+              addWorkspaceOrder,
+              IconButtonSurface(
+                label: l10n.addWorkspace,
+                glyph: TrackStateIconGlyph.repository,
+                onPressed: openWorkspaceOnboarding,
+                semanticsSortOrder: addWorkspaceOrder,
+                semanticsIdentifier:
+                    browserDesktopAddWorkspaceSemanticsIdentifier,
+                size: compact ? null : _desktopTopBarControlHeight,
+              ),
+            )
+          else
+            _orderedControl(
+              addWorkspaceOrder,
+              SecondaryButton(
+                label: l10n.addWorkspace,
+                icon: TrackStateIconGlyph.repository,
+                onPressed: openWorkspaceOnboarding,
+                height: _desktopTopBarControlHeight,
+                semanticsSortOrder: addWorkspaceOrder,
+                semanticsIdentifier:
+                    browserDesktopAddWorkspaceSemanticsIdentifier,
+              ),
+            ),
+        ],
+        if (workspaceSwitcherTrigger != null) ...[
+          const SizedBox(width: 8),
+          _orderedControl(7.0, workspaceSwitcherTrigger!),
+        ],
+      ],
+    );
+  }
+}
+
+class _TopBarWorkspaceSwitcherTrigger extends StatelessWidget {
+  const _TopBarWorkspaceSwitcherTrigger({
+    required this.summary,
+    required this.onPressed,
+    required this.expanded,
+    required this.triggerKey,
+    required this.focusNode,
+    required this.bindings,
+    required this.condensed,
+  });
+
+  final _WorkspaceDisplaySummary summary;
+  final VoidCallback? onPressed;
+  final bool expanded;
+  final GlobalKey triggerKey;
+  final FocusNode focusNode;
+  final Map<ShortcutActivator, VoidCallback> bindings;
+  final bool condensed;
+
+  @override
+  Widget build(BuildContext context) {
+    return TapRegion(
+      groupId: desktopWorkspaceSwitcherTapRegionGroupId,
+      child: SizedBox(
+        key: triggerKey,
+        child: CallbackShortcuts(
+          bindings: bindings,
+          child: KeyedSubtree(
+            key: const ValueKey('workspace-switcher-trigger'),
+            child: condensed
+                ? _WorkspaceSwitcherTriggerButton(
+                    summary: summary,
+                    compact: false,
+                    condensed: true,
+                    expanded: expanded,
+                    onPressed: onPressed,
+                    semanticsSortOrder: 7.0,
+                    semanticsIdentifier:
+                        browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
+                    controlsNodes: const {
+                      browserWorkspaceSwitcherSemanticsIdentifier,
+                    },
+                    focusNode: focusNode,
+                  )
+                : browser_focusable_control.BrowserFocusableControl(
+                    label: summary.semanticLabel,
+                    onPressed: onPressed,
+                    focusTargetId:
+                        browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
+                    panelId: browserWorkspaceSwitcherSemanticsIdentifier,
+                    controlsId: browserWorkspaceSwitcherSemanticsIdentifier,
+                    expanded: expanded,
+                    child: PrimaryButton(
+                      label: summary.textLabel,
+                      semanticLabel: summary.semanticLabel,
+                      icon: summary.icon,
+                      expanded: expanded,
+                      onPressed: onPressed,
+                      height: _desktopTopBarControlHeight,
+                      semanticsSortOrder: 7.0,
+                      semanticsIdentifier:
+                          browserDesktopWorkspaceSwitcherTriggerSemanticsIdentifier,
+                      controlsNodes: const {
+                        browserWorkspaceSwitcherSemanticsIdentifier,
+                      },
+                      focusNode: focusNode,
+                    ),
+                  ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TopBarSearchField extends StatelessWidget {
+  const _TopBarSearchField({
+    required this.l10n,
+    required this.viewModel,
+    required this.searchFocusNode,
+    required this.shiftFocusNode,
+  });
+
+  final AppLocalizations l10n;
+  final TrackerViewModel viewModel;
+  final FocusNode searchFocusNode;
+  final FocusNode shiftFocusNode;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.ts;
+    return CallbackShortcuts(
+      bindings: !kIsWeb
+          ? <ShortcutActivator, VoidCallback>{
+              const SingleActivator(
+                LogicalKeyboardKey.tab,
+                shift: true,
+              ): () => shiftFocusNode.requestFocus(),
+            }
+          : const <ShortcutActivator, VoidCallback>{},
+      child: Builder(
+        builder: (context) {
+          final desktopSearchField = TextField(
+            focusNode: searchFocusNode,
+            controller: TextEditingController(
+              text: viewModel.jql,
+            ),
+            onSubmitted: viewModel.updateQuery,
+            maxLines: 1,
+            style: Theme.of(
+              context,
+            ).textTheme.bodyMedium?.copyWith(height: 1),
+            textAlignVertical: TextAlignVertical.center,
+            decoration: InputDecoration(
+              isDense: true,
+              isCollapsed: true,
+              constraints: const BoxConstraints.tightFor(
+                height: _desktopTopBarControlHeight,
+              ),
+              contentPadding: const EdgeInsets.only(
+                right: 10,
+              ),
+              prefixIcon: Padding(
+                padding: const EdgeInsets.all(8),
+                child: TrackStateIcon(
+                  TrackStateIconGlyph.search,
+                  color: colors.muted,
+                  size: desktopTopBarIconSize,
+                  semanticLabel: l10n.searchIssues,
+                ),
+              ),
+              prefixIconConstraints:
+                  const BoxConstraints.tightFor(
+                    width: _desktopTopBarControlHeight,
+                    height: _desktopTopBarControlHeight,
+                  ),
+              hintText: l10n.jqlPlaceholder,
+              hintStyle: Theme.of(context)
+                  .textTheme
+                  .bodyMedium
+                  ?.copyWith(
+                    color: colors.muted,
+                    height: 1,
+                  ),
+            ),
+          );
+          if (kIsWeb) {
+            return Semantics(
+              identifier:
+                  browserDesktopSearchInputSemanticsIdentifier,
+              label: l10n.searchIssues,
+              textField: true,
+              child: desktopSearchField,
+            );
+          }
+          return Semantics(
+            focusable: true,
+            identifier:
+                browserDesktopSearchInputSemanticsIdentifier,
+            label: l10n.searchIssues,
+            sortKey: OrdinalSortKey(8.0),
+            textField: true,
+            child: desktopSearchField,
           );
         },
       ),
+    );
+  }
+}
+
+class _TopBarTrailingActions extends StatelessWidget {
+  const _TopBarTrailingActions({
+    required this.l10n,
+    required this.viewModel,
+    required this.compact,
+    required this.condensedDesktop,
+    required this.searchOrder,
+    required this.themeToggleOrder,
+  });
+
+  final AppLocalizations l10n;
+  final TrackerViewModel viewModel;
+  final bool compact;
+  final bool condensedDesktop;
+  final double searchOrder;
+  final double? themeToggleOrder;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const SizedBox(width: 8),
+        _orderedControl(
+          themeToggleOrder ?? searchOrder + 1,
+          IconButtonSurface(
+            label: viewModel.themePreference == ThemePreference.dark
+                ? l10n.lightTheme
+                : l10n.darkTheme,
+            glyph: viewModel.themePreference == ThemePreference.dark
+                ? TrackStateIconGlyph.sun
+                : TrackStateIconGlyph.moon,
+            onPressed: viewModel.toggleTheme,
+            size: compact ? null : _desktopTopBarControlHeight,
+            semanticsSortOrder: themeToggleOrder,
+          ),
+        ),
+        const SizedBox(width: 8),
+        ExcludeFocus(
+          child: Semantics(
+            container: true,
+            label: _profileDisplayName(viewModel),
+            child: ExcludeSemantics(
+              child: SizedBox(
+                height: compact ? null : _desktopTopBarControlHeight,
+                child: _TopBarProfile(
+                  l10n: l10n,
+                  viewModel: viewModel,
+                  compact: compact,
+                  condensedDesktop: condensedDesktop,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TopBarProfile extends StatelessWidget {
+  const _TopBarProfile({
+    required this.l10n,
+    required this.viewModel,
+    required this.compact,
+    required this.condensedDesktop,
+  });
+
+  final AppLocalizations l10n;
+  final TrackerViewModel viewModel;
+  final bool compact;
+  final bool condensedDesktop;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = context.ts;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        if (_hasVisibleProfileIdentity(viewModel) &&
+            !compact &&
+            !condensedDesktop) ...[
+          ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: 180,
+            ),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Text(
+                _profileDisplayName(viewModel),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context)
+                    .textTheme
+                    .labelLarge
+                    ?.copyWith(
+                      color: colors.text,
+                      fontWeight: FontWeight.w600,
+                      height: 1,
+                    ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+        ],
+        CircleAvatar(
+          radius: compact ? 18 : _desktopTopBarAvatarRadius,
+          backgroundColor: colors.primarySoft,
+          child: Text(
+            _profileInitials(l10n, viewModel),
+            style: TextStyle(
+              color: colors.text,
+              fontWeight: FontWeight.w700,
+              fontSize: compact ? null : 12,
+              height: 1,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
@@ -903,126 +1110,16 @@ Future<void> _showRepositoryAccessDialog(
   if (viewModel.usesLocalPersistence) {
     final project = viewModel.project;
     if (allowLocalGitHubConnection) {
-      final controller = TextEditingController();
-      var rememberToken = true;
-      final localHostedAccessConnected =
-          viewModel.hasLocalHostedAccessSession || hasLocalHostedAccess;
-      final dialogTitle = localHostedAccessConnected
-          ? l10n.manageGitHubAccess
-          : l10n.connectGitHub;
-      final connectionRequest = await showDialog<({String token, bool remember})?>(
-        context: context,
-        builder: (context) {
-          return StatefulBuilder(
-            builder: (context, setDialogState) {
-              void submitConnection() {
-                Navigator.of(
-                  context,
-                ).pop((token: controller.text, remember: rememberToken));
-              }
-
-              final connectionMessage =
-                  localHostedAccessConnected && viewModel.connectedUser != null
-                  ? l10n.githubConnected(
-                      viewModel.connectedUser!.login,
-                      project?.repository ?? l10n.configuredRepositoryFallback,
-                    )
-                  : l10n.localGitHostedAccessDescription;
-              return AlertDialog(
-                title: Text(dialogTitle),
-                content: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${l10n.repository}: '
-                        '${project?.repository ?? l10n.configuredRepositoryFallback}',
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '${l10n.branch}: '
-                        '${project?.branch ?? l10n.currentBranchFallback}',
-                      ),
-                      const SizedBox(height: 12),
-                      Text(connectionMessage),
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: controller,
-                        obscureText: true,
-                        decoration: InputDecoration(
-                          labelText: l10n.fineGrainedToken,
-                          helperText: l10n.fineGrainedTokenHelper,
-                        ),
-                        onSubmitted: (_) => submitConnection(),
-                      ),
-                      const SizedBox(height: 8),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: rememberToken,
-                        title: Text(l10n.rememberOnThisBrowser),
-                        subtitle: Text(l10n.rememberOnThisBrowserHelp),
-                        onChanged: (value) =>
-                            setDialogState(() => rememberToken = value ?? true),
-                      ),
-                    ],
-                  ),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: Text(l10n.cancel),
-                  ),
-                  FilledButton(
-                    onPressed: submitConnection,
-                    child: Text(l10n.connectToken),
-                  ),
-                ],
-              );
-            },
-          );
-        },
+      await _showLocalGitHubConnectionDialog(
+        context,
+        l10n,
+        viewModel,
+        project,
+        hasLocalHostedAccess: hasLocalHostedAccess,
       );
-      if (connectionRequest case final request?) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          unawaited(
-            viewModel.connectGitHub(request.token, remember: request.remember),
-          );
-        });
-      }
       return;
     }
-    await showDialog<void>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(l10n.localGitRuntimeTitle),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '${l10n.repository}: '
-                '${project?.repository ?? l10n.configuredRepositoryFallback}',
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '${l10n.branch}: '
-                '${project?.branch ?? l10n.currentBranchFallback}',
-              ),
-              const SizedBox(height: 12),
-              Text(l10n.localGitRuntimeDescription),
-            ],
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: Text(l10n.close),
-            ),
-          ],
-        );
-      },
-    );
+    await _showLocalGitRuntimeDialog(context, l10n, project);
     return;
   }
   final accessMode = viewModel.hostedRepositoryAccessMode;
@@ -1054,6 +1151,154 @@ Future<void> _showRepositoryAccessDialog(
       ),
     );
   });
+}
+
+Future<void> _showLocalGitRuntimeDialog(
+  BuildContext context,
+  AppLocalizations l10n,
+  ProjectConfig? project,
+) async {
+  await showDialog<void>(
+    context: context,
+    builder: (context) {
+      return AlertDialog(
+        title: Text(l10n.localGitRuntimeTitle),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${l10n.repository}: '
+              '${project?.repository ?? l10n.configuredRepositoryFallback}',
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '${l10n.branch}: '
+              '${project?.branch ?? l10n.currentBranchFallback}',
+            ),
+            const SizedBox(height: 12),
+            Text(l10n.localGitRuntimeDescription),
+          ],
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(l10n.close),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+Future<void> _showLocalGitHubConnectionDialog(
+  BuildContext context,
+  AppLocalizations l10n,
+  TrackerViewModel viewModel,
+  ProjectConfig? project, {
+  required bool hasLocalHostedAccess,
+}) async {
+  final controller = TextEditingController();
+  var rememberToken = true;
+  final localHostedAccessConnected =
+      viewModel.hasLocalHostedAccessSession || hasLocalHostedAccess;
+  final dialogTitle = localHostedAccessConnected
+      ? l10n.manageGitHubAccess
+      : l10n.connectGitHub;
+  final connectionRequest = await showDialog<({String token, bool remember})?>(
+    context: context,
+    builder: (context) {
+      return StatefulBuilder(
+        builder: (context, setDialogState) {
+          void submitConnection() {
+            Navigator.of(
+              context,
+            ).pop((token: controller.text, remember: rememberToken));
+          }
+
+          final connectionMessage = _localGitHubConnectionMessage(
+            l10n,
+            viewModel,
+            project,
+            localHostedAccessConnected,
+          );
+          return AlertDialog(
+            title: Text(dialogTitle),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${l10n.repository}: '
+                    '${project?.repository ?? l10n.configuredRepositoryFallback}',
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '${l10n.branch}: '
+                    '${project?.branch ?? l10n.currentBranchFallback}',
+                  ),
+                  const SizedBox(height: 12),
+                  Text(connectionMessage),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controller,
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: l10n.fineGrainedToken,
+                      helperText: l10n.fineGrainedTokenHelper,
+                    ),
+                    onSubmitted: (_) => submitConnection(),
+                  ),
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    value: rememberToken,
+                    title: Text(l10n.rememberOnThisBrowser),
+                    subtitle: Text(l10n.rememberOnThisBrowserHelp),
+                    onChanged: (value) =>
+                        setDialogState(() => rememberToken = value ?? true),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: Text(l10n.cancel),
+              ),
+              FilledButton(
+                onPressed: submitConnection,
+                child: Text(l10n.connectToken),
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+  if (connectionRequest case final request?) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(
+        viewModel.connectGitHub(request.token, remember: request.remember),
+      );
+    });
+  }
+}
+
+String _localGitHubConnectionMessage(
+  AppLocalizations l10n,
+  TrackerViewModel viewModel,
+  ProjectConfig? project,
+  bool localHostedAccessConnected,
+) {
+  if (!localHostedAccessConnected || viewModel.connectedUser == null) {
+    return l10n.localGitHostedAccessDescription;
+  }
+  return l10n.githubConnected(
+    viewModel.connectedUser!.login,
+    project?.repository ?? l10n.configuredRepositoryFallback,
+  );
 }
 
 class _HostedRepositoryAccessDialogResult {

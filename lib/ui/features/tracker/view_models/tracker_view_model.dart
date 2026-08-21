@@ -156,24 +156,29 @@ class TrackerViewModel extends ChangeNotifier {
   bool get hasStartupRecovery => startupRecovery != null;
 
   void dismissStartupRecovery() {
-    final snapshot = _snapshot;
-    if (snapshot != null && snapshot.startupRecovery != null) {
-      // Snapshot-carried recoveries are transient and derive from the latest
-      // repository load; create a clean snapshot without the recovery so the
-      // UI can be dismissed while the underlying data stays intact.
-      _snapshot = TrackerSnapshot(
-        project: snapshot.project,
-        issues: snapshot.issues,
-        repositoryIndex: snapshot.repositoryIndex,
-        loadWarnings: snapshot.loadWarnings,
-        readiness: snapshot.readiness,
-      );
-    }
+    _clearSnapshotStartupRecovery();
     if (_startupRecovery == null) {
       return;
     }
     _startupRecovery = null;
     notifyListeners();
+  }
+
+  void _clearSnapshotStartupRecovery() {
+    final snapshot = _snapshot;
+    if (snapshot == null || snapshot.startupRecovery == null) {
+      return;
+    }
+    // Snapshot-carried recoveries are transient and derive from the latest
+    // repository load; create a clean snapshot without the recovery so the
+    // UI can be dismissed while the underlying data stays intact.
+    _snapshot = TrackerSnapshot(
+      project: snapshot.project,
+      issues: snapshot.issues,
+      repositoryIndex: snapshot.repositoryIndex,
+      loadWarnings: snapshot.loadWarnings,
+      readiness: snapshot.readiness,
+    );
   }
 
   bool get isConnected =>
@@ -333,6 +338,31 @@ class TrackerViewModel extends ChangeNotifier {
 
   Future<void> load({bool deferAccessRestore = false}) async {
     final previousStartupRecovery = startupRecovery;
+    _resetStateForLoad();
+    Future<void> Function()? deferredAccessRestore;
+    try {
+      if (!await _primeStartupGitHubAccess()) {
+        return;
+      }
+      deferredAccessRestore = await _loadSnapshotAndPickDeferredRestore();
+      _publishLoadFallbackMessageAndFocusRecovery();
+      if (!deferAccessRestore && deferredAccessRestore != null) {
+        await deferredAccessRestore();
+      }
+      _configureWorkspaceSync();
+      if (deferAccessRestore && deferredAccessRestore != null) {
+        await _scheduleDeferredAccessRestore(deferredAccessRestore);
+      }
+    } on Object catch (error) {
+      await _recoverFromLoadError(error, previousStartupRecovery);
+    } finally {
+      _isLoading = false;
+      _publishStartupShellReadyDiagnosticIfNeeded();
+      notifyListeners();
+    }
+  }
+
+  void _resetStateForLoad() {
     startupAuthProbeDiagnostics.reset();
     _isLoading = true;
     _searchPage = const TrackStateIssueSearchPage.empty(
@@ -347,103 +377,81 @@ class TrackerViewModel extends ChangeNotifier {
     _startupTimeoutFallbackAwaitingShellReady = false;
     _startupHostedAccessModeOverride = null;
     notifyListeners();
-    Future<void> Function()? deferredAccessRestore;
-    var startedDeferredAccessRestore = false;
-    var waitedForDeferredAccessRestore = false;
+  }
 
-    Future<void> startDeferredAccessRestoreIfNeeded({
-      required bool waitForCompletion,
-    }) async {
-      final restore = deferredAccessRestore;
-      if (restore == null || startedDeferredAccessRestore) {
-        return;
-      }
-      startedDeferredAccessRestore = true;
-      if (waitForCompletion) {
-        waitedForDeferredAccessRestore = true;
-        await restore();
-        return;
-      }
-      unawaited(_finishDeferredAccessRestore(restore));
+  /// Returns false when startup aborted early because the hosted GitHub
+  /// token is missing (state is already finalized in that case).
+  Future<bool> _primeStartupGitHubAccess() async {
+    if (_repository is! ProviderBackedTrackStateRepository ||
+        usesLocalPersistence ||
+        !supportsGitHubAuth) {
+      return true;
     }
+    if (_shouldGuardInteractiveShell) {
+      _isAutomaticAccessRestoreInProgress = true;
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+    await _primeStartupGitHubAuthProbe();
+    if (!kIsWeb && await _hostedGitHubTokenIsMissing()) {
+      _recordMissingGitHubTokenStartupRecovery();
+      return false;
+    }
+    return true;
+  }
 
-    try {
-      if (_repository is ProviderBackedTrackStateRepository &&
-          !usesLocalPersistence &&
-          supportsGitHubAuth) {
-        deferredAccessRestore = _restoreGitHubConnection;
-        if (_shouldGuardInteractiveShell) {
-          _isAutomaticAccessRestoreInProgress = true;
-          if (!_disposed) {
-            notifyListeners();
-          }
-        }
-        await _primeStartupGitHubAuthProbe();
-        if (!kIsWeb) {
-          final missingToken = await _hostedGitHubTokenIsMissing();
-          if (missingToken) {
-            _startupHostedAccessModeOverride =
-                HostedRepositoryAccessMode.disconnected;
-            _startupRecovery = const TrackerStartupRecovery(
-              kind: TrackerStartupRecoveryKind.githubRateLimit,
-              failedPath: 'startup',
-            );
-            _isLoading = false;
-            _isAutomaticAccessRestoreInProgress = false;
-            if (!_disposed) {
-              notifyListeners();
-            }
-            return;
-          }
-        }
-      }
-      await _loadSnapshotAndSearch(allowHostedStartupFallback: true);
-      if (usesLocalPersistence) {
-        await _loadLocalRepositoryUser();
-        deferredAccessRestore = _restoreLocalHostedAccess;
-      } else if (supportsGitHubAuth) {
-        deferredAccessRestore ??= _restoreGitHubConnection;
-      }
-      if (_message == null && _snapshot?.loadWarnings.isNotEmpty == true) {
-        _message = TrackerMessage.repositoryConfigFallback(
-          _snapshot!.loadWarnings.first,
-        );
-      }
-      if (hasStartupRecovery && _snapshot != null) {
-        _section = TrackerSection.settings;
-      }
-      if (!deferAccessRestore && deferredAccessRestore != null) {
-        await startDeferredAccessRestoreIfNeeded(waitForCompletion: true);
-      }
-      _configureWorkspaceSync();
-      if (deferAccessRestore &&
-          deferredAccessRestore != null &&
-          !waitedForDeferredAccessRestore) {
-        await startDeferredAccessRestoreIfNeeded(waitForCompletion: false);
-      }
-    } on Object catch (error) {
-      final recovery = _startupRecoveryFrom(error);
-      if (recovery == null && previousStartupRecovery == null) {
-        _message = TrackerMessage.dataLoadFailed(error);
-      } else {
-        _startupRecovery = recovery ?? previousStartupRecovery;
-        if (supportsGitHubAuth) {
-          await _restoreGitHubConnection();
-        }
-        if (_message == null && _snapshot?.loadWarnings.isNotEmpty == true) {
-          _message = TrackerMessage.repositoryConfigFallback(
-            _snapshot!.loadWarnings.first,
-          );
-        }
-        if (hasStartupRecovery && _snapshot != null) {
-          _section = TrackerSection.settings;
-        }
-      }
-    } finally {
-      _isLoading = false;
-      _publishStartupShellReadyDiagnosticIfNeeded();
+  void _recordMissingGitHubTokenStartupRecovery() {
+    _startupHostedAccessModeOverride =
+        HostedRepositoryAccessMode.disconnected;
+    _startupRecovery = const TrackerStartupRecovery(
+      kind: TrackerStartupRecoveryKind.githubRateLimit,
+      failedPath: 'startup',
+    );
+    _isLoading = false;
+    _isAutomaticAccessRestoreInProgress = false;
+    if (!_disposed) {
       notifyListeners();
     }
+  }
+
+  Future<Future<void> Function()?> _loadSnapshotAndPickDeferredRestore() async {
+    await _loadSnapshotAndSearch(allowHostedStartupFallback: true);
+    if (usesLocalPersistence) {
+      await _loadLocalRepositoryUser();
+      return _restoreLocalHostedAccess;
+    }
+    if (supportsGitHubAuth) {
+      return _restoreGitHubConnection;
+    }
+    return null;
+  }
+
+  void _publishLoadFallbackMessageAndFocusRecovery() {
+    if (_message == null && _snapshot?.loadWarnings.isNotEmpty == true) {
+      _message = TrackerMessage.repositoryConfigFallback(
+        _snapshot!.loadWarnings.first,
+      );
+    }
+    if (hasStartupRecovery && _snapshot != null) {
+      _section = TrackerSection.settings;
+    }
+  }
+
+  Future<void> _recoverFromLoadError(
+    Object error,
+    TrackerStartupRecovery? previousStartupRecovery,
+  ) async {
+    final recovery = _startupRecoveryFrom(error);
+    if (recovery == null && previousStartupRecovery == null) {
+      _message = TrackerMessage.dataLoadFailed(error);
+      return;
+    }
+    _startupRecovery = recovery ?? previousStartupRecovery;
+    if (supportsGitHubAuth) {
+      await _restoreGitHubConnection();
+    }
+    _publishLoadFallbackMessageAndFocusRecovery();
   }
 
   Future<void> _finishDeferredAccessRestore(
@@ -451,6 +459,14 @@ class TrackerViewModel extends ChangeNotifier {
   ) async {
     await Future<void>.microtask(() {});
     unawaited(restore());
+  }
+
+  /// Starts the deferred restore without waiting for its completion, matching
+  /// the fire-and-forget timing of the original inline closure.
+  Future<void> _scheduleDeferredAccessRestore(
+    Future<void> Function() restore,
+  ) async {
+    unawaited(_finishDeferredAccessRestore(restore));
   }
 
   Future<void> retryStartupRecovery() async {
@@ -942,21 +958,57 @@ class TrackerViewModel extends ChangeNotifier {
     TrackStateIssue issue,
     IssueEditRequest request,
   ) async {
-    if (_hostedWriteAccessException('edit issue details') case final error?) {
-      _message = TrackerMessage.issueSaveFailed(error);
-      notifyListeners();
+    final prepared = _prepareIssueEdits(issue, request);
+    if (prepared == null) {
       return false;
     }
-    final normalizedSummary = request.summary.trim();
-    if (normalizedSummary.isEmpty) {
-      _message = TrackerMessage.issueSaveFailed(
-        const TrackStateRepositoryException(
-          'Issue summary is required before saving.',
-        ),
+    if (prepared.isNoOp) {
+      return true;
+    }
+    _isSaving = true;
+    _message = null;
+    notifyListeners();
+
+    try {
+      final result = await _applyIssueEdits(prepared);
+      await _finalizeIssueEditSave(
+        prepared,
+        saved: result.saved,
+        usedInMemoryLocalFallback: result.usedInMemoryLocalFallback,
       );
-      notifyListeners();
+      return true;
+    } on Object catch (error) {
+      _message = TrackerMessage.issueSaveFailed(error);
+      _selectedIssue = prepared.snapshot.issues.firstWhere(
+        (current) => current.key == issue.key,
+        orElse: () => issue,
+      );
       return false;
+    } finally {
+      _isSaving = false;
+      notifyListeners();
     }
+  }
+
+  _PreparedIssueEdits? _prepareIssueEdits(
+    TrackStateIssue issue,
+    IssueEditRequest request,
+  ) {
+    final rejection = _issueEditRejectionReason(request);
+    if (rejection != null) {
+      _message = TrackerMessage.issueSaveFailed(rejection);
+      notifyListeners();
+      return null;
+    }
+    final snapshot = _snapshot;
+    if (snapshot == null) {
+      return null;
+    }
+    final currentIssue = snapshot.issues.firstWhere(
+      (current) => current.key == issue.key,
+      orElse: () => issue,
+    );
+    final normalizedSummary = request.summary.trim();
     final normalizedDescription = request.description.trim();
     final normalizedAssignee = _normalizeNullable(request.assignee);
     final normalizedParentKey = _normalizeNullable(request.parentKey);
@@ -968,14 +1020,87 @@ class TrackerViewModel extends ChangeNotifier {
     final normalizedLabels = _normalizeStringList(request.labels);
     final normalizedComponents = _normalizeStringList(request.components);
     final normalizedFixVersions = _normalizeStringList(request.fixVersionIds);
-    final snapshot = _snapshot;
-    if (snapshot == null) {
-      return false;
-    }
-    final currentIssue = snapshot.issues.firstWhere(
-      (current) => current.key == issue.key,
-      orElse: () => issue,
+    final hierarchyChanged =
+        normalizedParentKey != currentIssue.parentKey ||
+        normalizedEpicKey != currentIssue.epicKey;
+    final transitionChanged =
+        normalizedTransitionStatusId != null &&
+        _canonicalConfigId(normalizedTransitionStatusId) !=
+            _canonicalConfigId(currentIssue.statusId);
+    final normalizedEffectiveResolutionId = _resolveEffectiveResolutionId(
+      snapshot: snapshot,
+      currentIssue: currentIssue,
+      normalizedResolutionId: normalizedResolutionId,
+      normalizedTransitionStatusId: normalizedTransitionStatusId,
+      transitionChanged: transitionChanged,
     );
+    if (_doneTransitionLacksResolution(
+      transitionChanged: transitionChanged,
+      normalizedTransitionStatusId: normalizedTransitionStatusId,
+      normalizedEffectiveResolutionId: normalizedEffectiveResolutionId,
+    )) {
+      _message = TrackerMessage.issueSaveFailed(
+        const TrackStateRepositoryException(
+          'Done transitions require a resolution before saving.',
+        ),
+      );
+      notifyListeners();
+      return null;
+    }
+    return _PreparedIssueEdits(
+      snapshot: snapshot,
+      currentIssue: currentIssue,
+      request: request,
+      normalizedSummary: normalizedSummary,
+      normalizedDescription: normalizedDescription,
+      normalizedAssignee: normalizedAssignee,
+      normalizedLabels: normalizedLabels,
+      normalizedComponents: normalizedComponents,
+      normalizedFixVersions: normalizedFixVersions,
+      normalizedParentKey: normalizedParentKey,
+      normalizedEpicKey: normalizedEpicKey,
+      normalizedTransitionStatusId: normalizedTransitionStatusId,
+      normalizedEffectiveResolutionId: normalizedEffectiveResolutionId,
+      fields: _changedIssueFields(
+        request: request,
+        currentIssue: currentIssue,
+        normalizedSummary: normalizedSummary,
+        normalizedDescription: normalizedDescription,
+        normalizedAssignee: normalizedAssignee,
+        normalizedLabels: normalizedLabels,
+        normalizedComponents: normalizedComponents,
+        normalizedFixVersions: normalizedFixVersions,
+      ),
+      hierarchyChanged: hierarchyChanged,
+      transitionChanged: transitionChanged,
+    );
+  }
+
+  TrackStateRepositoryException? _issueEditRejectionReason(
+    IssueEditRequest request,
+  ) {
+    final hostedError = _hostedWriteAccessException('edit issue details');
+    if (hostedError != null) {
+      return hostedError;
+    }
+    if (request.summary.trim().isEmpty) {
+      return const TrackStateRepositoryException(
+        'Issue summary is required before saving.',
+      );
+    }
+    return null;
+  }
+
+  Map<String, Object?> _changedIssueFields({
+    required IssueEditRequest request,
+    required TrackStateIssue currentIssue,
+    required String normalizedSummary,
+    required String normalizedDescription,
+    required String? normalizedAssignee,
+    required List<String> normalizedLabels,
+    required List<String> normalizedComponents,
+    required List<String> normalizedFixVersions,
+  }) {
     final fields = <String, Object?>{};
     if (normalizedSummary != currentIssue.summary.trim()) {
       fields['summary'] = normalizedSummary;
@@ -990,6 +1115,23 @@ class TrackerViewModel extends ChangeNotifier {
     if (normalizedAssignee != _normalizeNullable(currentIssue.assignee)) {
       fields['assignee'] = normalizedAssignee;
     }
+    _addChangedListFields(
+      fields,
+      currentIssue: currentIssue,
+      normalizedLabels: normalizedLabels,
+      normalizedComponents: normalizedComponents,
+      normalizedFixVersions: normalizedFixVersions,
+    );
+    return fields;
+  }
+
+  void _addChangedListFields(
+    Map<String, Object?> fields, {
+    required TrackStateIssue currentIssue,
+    required List<String> normalizedLabels,
+    required List<String> normalizedComponents,
+    required List<String> normalizedFixVersions,
+  }) {
     if (!listEquals(normalizedLabels, currentIssue.labels)) {
       fields['labels'] = normalizedLabels;
     }
@@ -999,172 +1141,187 @@ class TrackerViewModel extends ChangeNotifier {
     if (!listEquals(normalizedFixVersions, currentIssue.fixVersionIds)) {
       fields['fixVersions'] = normalizedFixVersions;
     }
-    final hierarchyChanged =
-        normalizedParentKey != currentIssue.parentKey ||
-        normalizedEpicKey != currentIssue.epicKey;
-    final transitionChanged =
-        normalizedTransitionStatusId != null &&
-        _canonicalConfigId(normalizedTransitionStatusId) !=
-            _canonicalConfigId(currentIssue.statusId);
-    final normalizedEffectiveResolutionId = !transitionChanged
-        ? normalizedResolutionId
-        : (_canonicalConfigId(normalizedTransitionStatusId) == 'done'
-              ? (normalizedResolutionId ??
-                    (snapshot.project.resolutionDefinitions.length == 1
-                        ? snapshot.project.resolutionDefinitions.single.id
-                        : null))
-              : null);
-    if (transitionChanged &&
+  }
+
+  String? _resolveEffectiveResolutionId({
+    required TrackerSnapshot snapshot,
+    required TrackStateIssue currentIssue,
+    required String? normalizedResolutionId,
+    required String? normalizedTransitionStatusId,
+    required bool transitionChanged,
+  }) {
+    if (!transitionChanged) {
+      return normalizedResolutionId;
+    }
+    if (_canonicalConfigId(normalizedTransitionStatusId) != 'done') {
+      return null;
+    }
+    return normalizedResolutionId ??
+        (snapshot.project.resolutionDefinitions.length == 1
+            ? snapshot.project.resolutionDefinitions.single.id
+            : null);
+  }
+
+  bool _doneTransitionLacksResolution({
+    required bool transitionChanged,
+    required String? normalizedTransitionStatusId,
+    required String? normalizedEffectiveResolutionId,
+  }) {
+    return transitionChanged &&
         _canonicalConfigId(normalizedTransitionStatusId) == 'done' &&
-        normalizedEffectiveResolutionId == null) {
-      _message = TrackerMessage.issueSaveFailed(
-        const TrackStateRepositoryException(
-          'Done transitions require a resolution before saving.',
+        normalizedEffectiveResolutionId == null;
+  }
+
+  Future<({TrackStateIssue saved, bool usedInMemoryLocalFallback})>
+  _applyIssueEdits(_PreparedIssueEdits prepared) async {
+    var saved = prepared.currentIssue;
+    if (prepared.fields.isNotEmpty) {
+      final updated = await _runSharedMutationStep(
+        () => _issueMutationService.updateFields(
+          issueKey: prepared.currentIssue.key,
+          fields: prepared.fields,
         ),
+        'The issue fields could not be saved.',
       );
-      notifyListeners();
-      return false;
+      if (updated == null) {
+        return _applyLegacyIssueEditFallback(prepared);
+      }
+      saved = updated;
     }
-    if (fields.isEmpty && !hierarchyChanged && !transitionChanged) {
-      return true;
-    }
-    _isSaving = true;
-    _message = null;
-    notifyListeners();
-
-    try {
-      TrackStateIssue saved = currentIssue;
-      var shouldUseLegacyFallback = false;
-      var usedInMemoryLocalFallback = false;
-      if (fields.isNotEmpty) {
-        final updateResult = await _issueMutationService.updateFields(
-          issueKey: currentIssue.key,
-          fields: fields,
-        );
-        if (_isSharedMutationUnsupported(updateResult)) {
-          shouldUseLegacyFallback = true;
-        } else if (!updateResult.isSuccess || updateResult.value == null) {
-          throw TrackStateRepositoryException(
-            updateResult.failure?.message ??
-                'The issue fields could not be saved.',
-          );
-        } else {
-          saved = updateResult.value!;
-        }
-      }
-      if (hierarchyChanged && !shouldUseLegacyFallback) {
-        final reassignResult = await _issueMutationService.reassignIssue(
-          issueKey: currentIssue.key,
-          parentKey: normalizedParentKey,
-          epicKey: normalizedEpicKey,
-        );
-        if (_isSharedMutationUnsupported(reassignResult)) {
-          shouldUseLegacyFallback = true;
-        } else if (!reassignResult.isSuccess || reassignResult.value == null) {
-          throw TrackStateRepositoryException(
-            reassignResult.failure?.message ??
-                'The issue hierarchy could not be updated.',
-          );
-        } else {
-          saved = reassignResult.value!;
-        }
-      }
-      if (transitionChanged && !shouldUseLegacyFallback) {
-        final transitionResult = await _issueMutationService.transitionIssue(
-          issueKey: currentIssue.key,
-          status: normalizedTransitionStatusId,
-          resolution: normalizedEffectiveResolutionId,
-        );
-        if (_isSharedMutationUnsupported(transitionResult)) {
-          shouldUseLegacyFallback = true;
-        } else if (!transitionResult.isSuccess ||
-            transitionResult.value == null) {
-          throw TrackStateRepositoryException(
-            transitionResult.failure?.message ??
-                'The issue workflow transition could not be saved.',
-          );
-        } else {
-          saved = transitionResult.value!;
-        }
-      }
-
-      if (shouldUseLegacyFallback &&
-          _canFallbackToLegacyDescriptionSave(
-            currentIssue: currentIssue,
-            fields: fields,
-            hierarchyChanged: hierarchyChanged,
-            transitionChanged: transitionChanged,
-          )) {
-        saved = await _repository.updateIssueDescription(
-          currentIssue,
-          normalizedDescription,
-        );
-      } else if (shouldUseLegacyFallback &&
-          _canFallbackToLegacyStatusSave(
-            currentIssue: currentIssue,
-            fields: fields,
-            hierarchyChanged: hierarchyChanged,
-            transitionStatusId: normalizedTransitionStatusId,
-          )) {
-        saved = await _repository.updateIssueStatus(
-          currentIssue,
-          _issueStatusFromConfigId(normalizedTransitionStatusId!),
-        );
-      } else if (shouldUseLegacyFallback && usesLocalPersistence) {
-        saved = _applyInMemoryLocalIssueEdits(
-          snapshot: snapshot,
-          currentIssue: currentIssue,
-          summary: normalizedSummary,
-          description: normalizedDescription,
-          priorityId: request.priorityId,
-          assignee: normalizedAssignee,
-          labels: normalizedLabels,
-          components: normalizedComponents,
-          fixVersionIds: normalizedFixVersions,
-          parentKey: normalizedParentKey,
-          epicKey: normalizedEpicKey,
-          transitionStatusId: normalizedTransitionStatusId,
-          resolutionId: normalizedEffectiveResolutionId,
-        );
-        usedInMemoryLocalFallback = true;
-      } else if (shouldUseLegacyFallback) {
-        throw const TrackStateRepositoryException(
-          'This repository implementation does not expose shared mutations.',
-        );
-      }
-      if (!usedInMemoryLocalFallback) {
-        _applyTargetedIssueRefresh(saved);
-      }
-      _selectIssueFromSnapshot(saved);
-      await _refreshSearchResultsAfterMutation(preferLoadedSnapshot: true);
-      if (transitionChanged) {
-        final project = _snapshot!.project;
-        final statusLabel = project.statusLabel(saved.statusId);
-        _message = usesLocalPersistence
-            ? TrackerMessage.localGitMoveCommitted(
-                issueKey: saved.key,
-                statusLabel: statusLabel,
-                branch: project.branch,
-              )
-            : _isConnected
-            ? TrackerMessage.githubMoveCommitted(
-                issueKey: saved.key,
-                statusLabel: statusLabel,
-              )
-            : TrackerMessage.movePendingGitHubPersistence(issueKey: saved.key);
-      }
-      return true;
-    } on Object catch (error) {
-      _message = TrackerMessage.issueSaveFailed(error);
-      _selectedIssue = snapshot.issues.firstWhere(
-        (current) => current.key == issue.key,
-        orElse: () => issue,
+    if (prepared.hierarchyChanged) {
+      final reassigned = await _runSharedMutationStep(
+        () => _issueMutationService.reassignIssue(
+          issueKey: prepared.currentIssue.key,
+          parentKey: prepared.normalizedParentKey,
+          epicKey: prepared.normalizedEpicKey,
+        ),
+        'The issue hierarchy could not be updated.',
       );
-      return false;
-    } finally {
-      _isSaving = false;
-      notifyListeners();
+      if (reassigned == null) {
+        return _applyLegacyIssueEditFallback(prepared);
+      }
+      saved = reassigned;
     }
+    if (prepared.transitionChanged) {
+      final transitioned = await _runSharedMutationStep(
+        () => _issueMutationService.transitionIssue(
+          issueKey: prepared.currentIssue.key,
+          status: prepared.normalizedTransitionStatusId!,
+          resolution: prepared.normalizedEffectiveResolutionId,
+        ),
+        'The issue workflow transition could not be saved.',
+      );
+      if (transitioned == null) {
+        return _applyLegacyIssueEditFallback(prepared);
+      }
+      saved = transitioned;
+    }
+    return (saved: saved, usedInMemoryLocalFallback: false);
+  }
+
+  /// Runs one shared-mutation step. Returns null when the repository does
+  /// not expose shared mutations and the legacy fallback should run instead.
+  Future<TrackStateIssue?> _runSharedMutationStep(
+    Future<IssueMutationResult<TrackStateIssue>> Function() run,
+    String failureMessage,
+  ) async {
+    final result = await run();
+    if (_isSharedMutationUnsupported(result)) {
+      return null;
+    }
+    if (!result.isSuccess || result.value == null) {
+      throw TrackStateRepositoryException(
+        result.failure?.message ?? failureMessage,
+      );
+    }
+    return result.value;
+  }
+
+  Future<({TrackStateIssue saved, bool usedInMemoryLocalFallback})>
+  _applyLegacyIssueEditFallback(_PreparedIssueEdits prepared) async {
+    if (_canFallbackToLegacyDescriptionSave(
+      currentIssue: prepared.currentIssue,
+      fields: prepared.fields,
+      hierarchyChanged: prepared.hierarchyChanged,
+      transitionChanged: prepared.transitionChanged,
+    )) {
+      return (
+        saved: await _repository.updateIssueDescription(
+          prepared.currentIssue,
+          prepared.normalizedDescription,
+        ),
+        usedInMemoryLocalFallback: false,
+      );
+    }
+    if (_canFallbackToLegacyStatusSave(
+      currentIssue: prepared.currentIssue,
+      fields: prepared.fields,
+      hierarchyChanged: prepared.hierarchyChanged,
+      transitionStatusId: prepared.normalizedTransitionStatusId,
+    )) {
+      return (
+        saved: await _repository.updateIssueStatus(
+          prepared.currentIssue,
+          _issueStatusFromConfigId(prepared.normalizedTransitionStatusId!),
+        ),
+        usedInMemoryLocalFallback: false,
+      );
+    }
+    if (usesLocalPersistence) {
+      return (
+        saved: _applyInMemoryLocalIssueEdits(
+          snapshot: prepared.snapshot,
+          currentIssue: prepared.currentIssue,
+          summary: prepared.normalizedSummary,
+          description: prepared.normalizedDescription,
+          priorityId: prepared.request.priorityId,
+          assignee: prepared.normalizedAssignee,
+          labels: prepared.normalizedLabels,
+          components: prepared.normalizedComponents,
+          fixVersionIds: prepared.normalizedFixVersions,
+          parentKey: prepared.normalizedParentKey,
+          epicKey: prepared.normalizedEpicKey,
+          transitionStatusId: prepared.normalizedTransitionStatusId,
+          resolutionId: prepared.normalizedEffectiveResolutionId,
+        ),
+        usedInMemoryLocalFallback: true,
+      );
+    }
+    throw const TrackStateRepositoryException(
+      'This repository implementation does not expose shared mutations.',
+    );
+  }
+
+  Future<void> _finalizeIssueEditSave(
+    _PreparedIssueEdits prepared, {
+    required TrackStateIssue saved,
+    required bool usedInMemoryLocalFallback,
+  }) async {
+    if (!usedInMemoryLocalFallback) {
+      _applyTargetedIssueRefresh(saved);
+    }
+    _selectIssueFromSnapshot(saved);
+    await _refreshSearchResultsAfterMutation(preferLoadedSnapshot: true);
+    if (prepared.transitionChanged) {
+      _message = _transitionSuccessMessage(saved);
+    }
+  }
+
+  TrackerMessage _transitionSuccessMessage(TrackStateIssue saved) {
+    final project = _snapshot!.project;
+    final statusLabel = project.statusLabel(saved.statusId);
+    return usesLocalPersistence
+        ? TrackerMessage.localGitMoveCommitted(
+            issueKey: saved.key,
+            statusLabel: statusLabel,
+            branch: project.branch,
+          )
+        : _isConnected
+        ? TrackerMessage.githubMoveCommitted(
+            issueKey: saved.key,
+            statusLabel: statusLabel,
+          )
+        : TrackerMessage.movePendingGitHubPersistence(issueKey: saved.key);
   }
 
   Future<bool> saveProjectSettings(ProjectSettingsCatalog settings) async {
@@ -1423,33 +1580,56 @@ class TrackerViewModel extends ChangeNotifier {
       return;
     }
     try {
-      final effectiveQuery = _activeSearchJql(_jql);
-      final searchPage = await _repository.searchIssuePage(
-        effectiveQuery,
-        maxResults: _maxResultsForQuery(
-          _jql,
-          fallbackMaxResults: _searchResults.isEmpty
-              ? _searchPageSize
-              : _searchResults.length,
-        ),
-      );
-      if (!_isSearchRequestCurrent(requestToken)) {
-        return;
-      }
-      _applySearchPage(
-        searchPage,
+      await _refreshSearchResultsFromRepository(
+        requestToken: requestToken,
         retainSelectionWhenMissing: retainSelectionWhenMissing,
       );
     } on Object catch (_) {
-      if (preferLoadedSnapshot && _snapshot != null) {
-        _refreshSearchResultsFromLoadedSnapshot(
-          _snapshot!,
-          requestToken: requestToken,
-          retainSelectionWhenMissing: retainSelectionWhenMissing,
-        );
-      }
-      // Keep the existing search results when a background refresh fails.
+      _fallbackToLoadedSnapshotOnRefreshFailure(
+        preferLoadedSnapshot: preferLoadedSnapshot,
+        requestToken: requestToken,
+        retainSelectionWhenMissing: retainSelectionWhenMissing,
+      );
     }
+  }
+
+  Future<void> _refreshSearchResultsFromRepository({
+    required int requestToken,
+    required bool retainSelectionWhenMissing,
+  }) async {
+    final effectiveQuery = _activeSearchJql(_jql);
+    final searchPage = await _repository.searchIssuePage(
+      effectiveQuery,
+      maxResults: _maxResultsForQuery(
+        _jql,
+        fallbackMaxResults: _searchResults.isEmpty
+            ? _searchPageSize
+            : _searchResults.length,
+      ),
+    );
+    if (!_isSearchRequestCurrent(requestToken)) {
+      return;
+    }
+    _applySearchPage(
+      searchPage,
+      retainSelectionWhenMissing: retainSelectionWhenMissing,
+    );
+  }
+
+  void _fallbackToLoadedSnapshotOnRefreshFailure({
+    required bool preferLoadedSnapshot,
+    required int? requestToken,
+    required bool retainSelectionWhenMissing,
+  }) {
+    if (!preferLoadedSnapshot || _snapshot == null) {
+      // Keep the existing search results when a background refresh fails.
+      return;
+    }
+    _refreshSearchResultsFromLoadedSnapshot(
+      _snapshot!,
+      requestToken: requestToken,
+      retainSelectionWhenMissing: retainSelectionWhenMissing,
+    );
   }
 
   void _refreshSearchResultsFromLoadedSnapshot(
@@ -1697,23 +1877,33 @@ class TrackerViewModel extends ChangeNotifier {
 
   Future<void> downloadIssueAttachment(IssueAttachment attachment) async {
     try {
-      final bytes = await _repository.downloadAttachment(attachment);
-      final launched = await launchAttachmentDownload(
-        bytes,
-        fileName: attachment.name,
-        mediaType: attachment.mediaType,
-      );
-      if (!launched) {
-        throw TrackStateRepositoryException(
-          'Unable to open ${attachment.name} for download.',
-        );
-      }
-      if (_message != null) {
-        _message = null;
-        notifyListeners();
-      }
+      await _downloadAndLaunchIssueAttachment(attachment);
+      _clearMessageIfPresent();
     } on Object catch (error) {
       _message = TrackerMessage.attachmentDownloadFailed(error);
+      notifyListeners();
+    }
+  }
+
+  Future<void> _downloadAndLaunchIssueAttachment(
+    IssueAttachment attachment,
+  ) async {
+    final bytes = await _repository.downloadAttachment(attachment);
+    final launched = await launchAttachmentDownload(
+      bytes,
+      fileName: attachment.name,
+      mediaType: attachment.mediaType,
+    );
+    if (!launched) {
+      throw TrackStateRepositoryException(
+        'Unable to open ${attachment.name} for download.',
+      );
+    }
+  }
+
+  void _clearMessageIfPresent() {
+    if (_message != null) {
+      _message = null;
       notifyListeners();
     }
   }
@@ -1819,6 +2009,10 @@ class TrackerViewModel extends ChangeNotifier {
     }
     final project = _snapshot?.project;
     if (project == null) return;
+    await _openGitHubAppLogin(project);
+  }
+
+  Future<void> _openGitHubAppLogin(ProjectConfig project) async {
     if (githubAuthProxyUrl.isNotEmpty) {
       final proxyUri = Uri.parse(githubAuthProxyUrl).replace(
         queryParameters: {
@@ -1849,31 +2043,16 @@ class TrackerViewModel extends ChangeNotifier {
       final target = await _connectionTarget();
       if (target == null || _isConnected) return;
       final callbackToken = _callbackToken();
-      final storedToken =
-          callbackToken ??
-          await _authStore.readToken(
-            repository: target.repository,
-            workspaceId: _workspaceId,
-          );
+      final storedToken = await _resolveGitHubRestoreToken(
+        callbackToken: callbackToken,
+        target: target,
+      );
       if (storedToken == null || storedToken.isEmpty) {
-        if (_callbackCode() != null) {
-          _message = TrackerMessage.githubAuthorizationCodeReturned();
-          if (!_isLoading && !_disposed) {
-            notifyListeners();
-          }
-        }
+        _notifyGitHubAuthorizationCodeReturned();
         return;
       }
       try {
-        if (kIsWeb) {
-          final repository = _repository;
-          if (repository is ProviderBackedTrackStateRepository) {
-            final providerAdapter = repository.providerAdapter;
-            if (providerAdapter is GitHubTrackStateProvider) {
-              providerAdapter.startStartupAuthProbe(storedToken);
-            }
-          }
-        }
+        _startWebStartupAuthProbe(storedToken);
         final completedWithinTimeout =
             await _runAutomaticRepositoryConnectionRestore(
               connect: () => _repository.connect(
@@ -1883,79 +2062,162 @@ class TrackerViewModel extends ChangeNotifier {
                   token: storedToken,
                 ),
               ),
-              onSuccess: (user) async {
-                _connectedUser = user;
-                _isConnected = true;
-                if (callbackToken != null) {
-                  _startupHostedAccessModeOverride = null;
-                } else if (_snapshot != null &&
-                    _repository is ProviderBackedTrackStateRepository &&
-                    _repository.usesHostedStartupShellFallback(_snapshot)) {
-                  // The shell was blocked while the deferred auth probe ran over
-                  // the fallback snapshot. Now that auth succeeded we can switch
-                  // from the guarded loading state to the disconnected/read-only
-                  // shell so the user sees the real UI instead of the spinner.
-                  _startupHostedAccessModeOverride =
-                      HostedRepositoryAccessMode.disconnected;
-                }
-                if (callbackToken != null) {
-                  await _authStore.saveToken(
-                    callbackToken,
-                    repository: _workspaceId == null ? target.repository : null,
-                    workspaceId: _workspaceId,
-                  );
-                  if (_workspaceId != null) {
-                    await _authStore.saveToken(
-                      callbackToken,
-                      repository: target.repository,
-                    );
-                  }
-                }
-                await _resumeStartupRecoveryAfterAuthentication();
-                await _reloadHostedStartupShellFallbackIfNeeded();
-                _clearStaleStartupRecoveryAfterSuccessfulConnection();
-                if (callbackToken != null) {
-                  _message = TrackerMessage.githubConnected(
-                    login: user.login,
-                    repository: target.repository,
-                  );
-                }
-              },
-              onError: (error) async {
-                if (_isHostedAuthenticationFailure(error)) {
-                  _message = TrackerMessage.storedGitHubTokenInvalid(error);
-                  await _authStore.clearToken(
-                    repository: target.repository,
-                    workspaceId: _workspaceId,
-                  );
-                } else {
-                  final recovery = _startupRecoveryFrom(error);
-                  if (recovery != null) {
-                    _startupRecovery = recovery;
-                  } else {
-                    _message ??= TrackerMessage.dataLoadFailed(error);
-                  }
-                }
-              },
-              onFinally: () async {
-                _bindProviderSession();
-              },
+              onSuccess: (user) => _completeGitHubConnectionRestore(
+                user,
+                target: target,
+                callbackToken: callbackToken,
+              ),
+              onError: (error) => _handleGitHubConnectionRestoreError(
+                error,
+                target: target,
+              ),
+              onFinally: () async => _bindProviderSession(),
             );
-        if (!completedWithinTimeout &&
-            _startupHostedAccessModeOverride == null &&
-            _snapshot != null) {
-          _startupHostedAccessModeOverride =
-              HostedRepositoryAccessMode.disconnected;
-          if (!_disposed) {
-            notifyListeners();
-          }
-        }
+        _applyStartupTimeoutFallbackShell(completedWithinTimeout);
       } on Object catch (_) {
         _bindProviderSession();
         rethrow;
       }
     } finally {
       _isAutomaticAccessRestoreInProgress = false;
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<String?> _resolveGitHubRestoreToken({
+    required String? callbackToken,
+    required ({String repository, String branch}) target,
+  }) async {
+    return callbackToken ??
+        await _authStore.readToken(
+          repository: target.repository,
+          workspaceId: _workspaceId,
+        );
+  }
+
+  void _notifyGitHubAuthorizationCodeReturned() {
+    if (_callbackCode() != null) {
+      _message = TrackerMessage.githubAuthorizationCodeReturned();
+      if (!_isLoading && !_disposed) {
+        notifyListeners();
+      }
+    }
+  }
+
+  GitHubTrackStateProvider? _githubStartupProbeAdapter() {
+    final repository = _repository;
+    if (repository is! ProviderBackedTrackStateRepository) return null;
+    final providerAdapter = repository.providerAdapter;
+    if (providerAdapter is! GitHubTrackStateProvider) return null;
+    return providerAdapter;
+  }
+
+  void _startWebStartupAuthProbe(String storedToken) {
+    if (!kIsWeb) return;
+    _githubStartupProbeAdapter()?.startStartupAuthProbe(storedToken);
+  }
+
+  Future<void> _completeGitHubConnectionRestore(
+    RepositoryUser user, {
+    required ({String repository, String branch}) target,
+    required String? callbackToken,
+  }) async {
+    _connectedUser = user;
+    _isConnected = true;
+    _applyStartupAccessModeAfterAuthentication(callbackToken: callbackToken);
+    await _persistGitHubCallbackToken(
+      callbackToken: callbackToken,
+      target: target,
+    );
+    await _resumeStartupRecoveryAfterAuthentication();
+    await _reloadHostedStartupShellFallbackIfNeeded();
+    _clearStaleStartupRecoveryAfterSuccessfulConnection();
+    if (callbackToken != null) {
+      _message = TrackerMessage.githubConnected(
+        login: user.login,
+        repository: target.repository,
+      );
+    }
+  }
+
+  void _applyStartupAccessModeAfterAuthentication({
+    required String? callbackToken,
+  }) {
+    if (callbackToken != null) {
+      _startupHostedAccessModeOverride = null;
+      return;
+    }
+    final snapshot = _snapshot;
+    final repository = _repository;
+    if (snapshot != null &&
+        repository is ProviderBackedTrackStateRepository &&
+        repository.usesHostedStartupShellFallback(snapshot)) {
+      // The shell was blocked while the deferred auth probe ran over
+      // the fallback snapshot. Now that auth succeeded we can switch
+      // from the guarded loading state to the disconnected/read-only
+      // shell so the user sees the real UI instead of the spinner.
+      _startupHostedAccessModeOverride =
+          HostedRepositoryAccessMode.disconnected;
+    }
+  }
+
+  Future<void> _persistWorkspaceScopedGitHubToken(
+    String callbackToken, {
+    required ({String repository, String branch}) target,
+  }) async {
+    if (_workspaceId == null) {
+      return;
+    }
+    await _authStore.saveToken(
+      callbackToken,
+      repository: target.repository,
+    );
+  }
+
+  Future<void> _persistGitHubCallbackToken({
+    required String? callbackToken,
+    required ({String repository, String branch}) target,
+  }) async {
+    if (callbackToken == null) return;
+    await _authStore.saveToken(
+      callbackToken,
+      repository: _workspaceId == null ? target.repository : null,
+      workspaceId: _workspaceId,
+    );
+    await _persistWorkspaceScopedGitHubToken(
+      callbackToken,
+      target: target,
+    );
+  }
+
+  Future<void> _handleGitHubConnectionRestoreError(
+    Object error, {
+    required ({String repository, String branch}) target,
+  }) async {
+    if (_isHostedAuthenticationFailure(error)) {
+      _message = TrackerMessage.storedGitHubTokenInvalid(error);
+      await _authStore.clearToken(
+        repository: target.repository,
+        workspaceId: _workspaceId,
+      );
+      return;
+    }
+    final recovery = _startupRecoveryFrom(error);
+    if (recovery != null) {
+      _startupRecovery = recovery;
+    } else {
+      _message ??= TrackerMessage.dataLoadFailed(error);
+    }
+  }
+
+  void _applyStartupTimeoutFallbackShell(bool completedWithinTimeout) {
+    if (!completedWithinTimeout &&
+        _startupHostedAccessModeOverride == null &&
+        _snapshot != null) {
+      _startupHostedAccessModeOverride =
+          HostedRepositoryAccessMode.disconnected;
       if (!_disposed) {
         notifyListeners();
       }
@@ -2029,32 +2291,49 @@ class TrackerViewModel extends ChangeNotifier {
   }
 
   Future<void> _primeStartupGitHubAuthProbe() async {
-    if (!kIsWeb) {
+    if (!kIsWeb || !supportsGitHubAuth) {
       return;
     }
+    await _probeStartupGitHubAuthFromStore();
+  }
+
+  Future<void> _probeStartupGitHubAuthFromStore() async {
+    final providerAdapter = _startupGitHubProviderAdapter();
+    if (providerAdapter == null) return;
+    final storedToken = await _startupGitHubStoredToken(providerAdapter);
+    if (storedToken == null) return;
+    providerAdapter.startStartupAuthProbe(storedToken);
+  }
+
+  GitHubTrackStateProvider? _startupGitHubProviderAdapter() {
     final repository = _repository;
     if (repository is! ProviderBackedTrackStateRepository ||
-        usesLocalPersistence ||
-        !supportsGitHubAuth) {
-      return;
+        repository.usesLocalPersistence) {
+      return null;
     }
-    final providerAdapter = repository.providerAdapter;
-    if (providerAdapter is! GitHubTrackStateProvider) {
-      return;
-    }
+    return _asGitHubProviderAdapter(repository.providerAdapter);
+  }
+
+  GitHubTrackStateProvider? _asGitHubProviderAdapter(
+    TrackStateProviderAdapter providerAdapter,
+  ) => providerAdapter is GitHubTrackStateProvider ? providerAdapter : null;
+
+  Future<String?> _startupGitHubStoredToken(
+    GitHubTrackStateProvider providerAdapter,
+  ) async {
     final repositoryName = providerAdapter.repositoryLabel.trim();
-    if (repositoryName.isEmpty) {
-      return;
-    }
+    if (repositoryName.isEmpty) return null;
     final storedToken = await _authStore.readToken(
       repository: repositoryName,
       workspaceId: _workspaceId,
     );
-    if (storedToken == null || storedToken.trim().isEmpty) {
-      return;
-    }
-    providerAdapter.startStartupAuthProbe(storedToken);
+    return _storedGitHubTokenOrNone(storedToken);
   }
+
+  String? _storedGitHubTokenOrNone(String? storedToken) =>
+      storedToken == null || storedToken.trim().isEmpty
+      ? null
+      : storedToken;
 
   Future<bool> _hostedGitHubTokenIsMissing() async {
     final repository = _repository;
@@ -2178,33 +2457,58 @@ class TrackerViewModel extends ChangeNotifier {
       return;
     }
     if (loadingSet.contains(issue.key)) {
-      while (!_disposed && loadingSet.contains(issue.key)) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
+      await _awaitPendingIssueHydration(loadingSet, issue.key);
       return;
     }
     loadingSet.add(issue.key);
     _clearIssueDeferredError(issue.key, _deferredSectionForScope(scope));
     notifyListeners();
+    try {
+      await _hydrateIssueAndApplyRefresh(
+        currentIssue,
+        repository: repository,
+        scopes: {scope},
+      );
+    } finally {
+      loadingSet.remove(issue.key);
+      notifyListeners();
+    }
+  }
+
+  Future<void> _awaitPendingIssueHydration(
+    Set<String> loadingSet,
+    String issueKey,
+  ) async {
+    while (!_disposed && loadingSet.contains(issueKey)) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
+
+  Future<void> _hydrateIssueAndApplyRefresh(
+    TrackStateIssue issue, {
+    required ProviderBackedTrackStateRepository repository,
+    required Set<IssueHydrationScope> scopes,
+    bool force = false,
+  }) async {
     final hydrationContextToken = _captureIssueHydrationContext();
     try {
       final hydrated = await repository.hydrateIssue(
-        currentIssue,
-        scopes: {scope},
+        issue,
+        scopes: scopes,
+        force: force,
       );
       if (!_shouldApplyHydratedIssueRefresh(
         hydrationContextToken: hydrationContextToken,
-        issueKey: currentIssue.key,
+        issueKey: issue.key,
       )) {
         return;
       }
       _applyTargetedIssueRefresh(hydrated);
-      _clearIssueDeferredError(issue.key, _deferredSectionForScope(scope));
       _refreshSearchResultsFromLoadedSnapshot(_snapshot!);
     } on TrackStatePartialHydrationException catch (error) {
       if (!_shouldApplyHydratedIssueRefresh(
         hydrationContextToken: hydrationContextToken,
-        issueKey: currentIssue.key,
+        issueKey: issue.key,
       )) {
         return;
       }
@@ -2218,14 +2522,13 @@ class TrackerViewModel extends ChangeNotifier {
         );
       }
     } on Object catch (error) {
-      _setIssueDeferredError(
-        issue.key,
-        _deferredSectionForScope(scope),
-        '$error',
-      );
-    } finally {
-      loadingSet.remove(issue.key);
-      notifyListeners();
+      for (final scope in scopes) {
+        _setIssueDeferredError(
+          issue.key,
+          _deferredSectionForScope(scope),
+          '$error',
+        );
+      }
     }
   }
 
@@ -2237,20 +2540,10 @@ class TrackerViewModel extends ChangeNotifier {
         allowHostedStartupFallback &&
         repository is ProviderBackedTrackStateRepository &&
         !repository.usesLocalPersistence;
-    final snapshot = await (() async {
-      if (allowHostedStartupFallback &&
-          repository is ProviderBackedTrackStateRepository &&
-          !repository.usesLocalPersistence &&
-          _snapshot == null) {
-        final loadFuture = repository.loadSnapshot();
-        try {
-          return await loadFuture.timeout(repository.hostedStartupProbeTimeout);
-        } on TimeoutException {
-          return repository.buildHostedStartupFallbackSnapshot();
-        }
-      }
-      return repository.loadSnapshot();
-    })();
+    final snapshot = await _loadSnapshotWithHostedFallback(
+      repository,
+      allowHostedStartupFallback: allowHostedStartupFallback,
+    );
     final isFallback = repository is ProviderBackedTrackStateRepository &&
         repository.usesHostedStartupShellFallback(snapshot);
     await _applyReloadedSnapshot(
@@ -2294,38 +2587,82 @@ class TrackerViewModel extends ChangeNotifier {
     );
   }
 
+  Future<TrackerSnapshot> _loadSnapshotWithHostedFallback(
+    TrackStateRepository repository, {
+    required bool allowHostedStartupFallback,
+  }) async {
+    if (allowHostedStartupFallback &&
+        repository is ProviderBackedTrackStateRepository &&
+        !repository.usesLocalPersistence &&
+        _snapshot == null) {
+      final loadFuture = repository.loadSnapshot();
+      try {
+        return await loadFuture.timeout(repository.hostedStartupProbeTimeout);
+      } on TimeoutException {
+        return repository.buildHostedStartupFallbackSnapshot();
+      }
+    }
+    return repository.loadSnapshot();
+  }
+
   Future<bool> publishHostedStartupFallbackShell() async {
     if (_snapshot != null) {
       return true;
     }
+    final shell = _hostedStartupFallbackShell();
+    if (shell == null) {
+      return false;
+    }
+    await _publishHostedStartupFallbackShell(shell);
+    return true;
+  }
+
+  ({ProviderBackedTrackStateRepository repository, TrackerSnapshot snapshot})?
+  _hostedStartupFallbackShell() {
     final repository = _repository;
     if (repository is! ProviderBackedTrackStateRepository ||
         repository.usesLocalPersistence) {
-      return false;
+      return null;
     }
-    final snapshot = repository.buildHostedStartupFallbackSnapshot();
+    return (
+      repository: repository,
+      snapshot: repository.buildHostedStartupFallbackSnapshot(),
+    );
+  }
+
+  Future<void> _publishHostedStartupFallbackShell(
+    ({ProviderBackedTrackStateRepository repository, TrackerSnapshot snapshot})
+    shell,
+  ) async {
     await _applyReloadedSnapshot(
-      snapshot,
+      shell.snapshot,
       previousSelectedIssue: _selectedIssue,
       preferredSelectedIssueKey: _selectedIssue?.key,
     );
     _startupHostedAccessModeOverride = HostedRepositoryAccessMode.disconnected;
-    if (_message == null && snapshot.loadWarnings.isNotEmpty) {
-      _message = TrackerMessage.repositoryConfigFallback(
-        snapshot.loadWarnings.first,
-      );
-    }
-    if (hasStartupRecovery && _snapshot != null) {
-      _section = TrackerSection.settings;
-    }
+    _showHostedFallbackShellMessage(shell.snapshot);
+    _revealStartupRecoverySectionForFallbackShell();
     startupAuthProbeDiagnostics.recordFallbackShellReady(
-      timeout: repository.hostedStartupProbeTimeout,
+      timeout: shell.repository.hostedStartupProbeTimeout,
     );
     _publishStartupShellReadyDiagnosticIfNeeded();
     if (!_disposed) {
       notifyListeners();
     }
-    return true;
+  }
+
+  void _showHostedFallbackShellMessage(TrackerSnapshot snapshot) {
+    if (_message == null && snapshot.loadWarnings.isNotEmpty) {
+      _message = TrackerMessage.repositoryConfigFallback(
+        snapshot.loadWarnings.first,
+      );
+    }
+  }
+
+  void _revealStartupRecoverySectionForFallbackShell() {
+    if (hasStartupRecovery && _snapshot != null) {
+      _section = TrackerSection.settings;
+    }
   }
 
   Future<void> _loadInitialSearchPage({
@@ -2371,34 +2708,46 @@ class TrackerViewModel extends ChangeNotifier {
       return null;
     }
     if (previousSelectedKey != null) {
-      for (final issue in issues) {
-        if (issue.key == previousSelectedKey) {
-          return issue;
-        }
+      final restored = _issueByKey(issues, previousSelectedKey);
+      if (restored != null) {
+        return restored;
       }
-      if (!fallbackWhenMissing) {
-        return null;
-      }
-    } else if (!fallbackWhenMissing) {
+    }
+    if (!fallbackWhenMissing) {
       return null;
     }
-    for (final issue in issues) {
-      if (!issue.isEpic && !issue.isArchived) {
-        return issue;
-      }
-    }
-    for (final issue in issues) {
-      if (!issue.isEpic) {
-        return issue;
-      }
-    }
-    for (final issue in issues) {
-      if (!issue.isArchived) {
-        return issue;
-      }
-    }
-    return issues.first;
+    return _fallbackSelectedIssue(issues);
   }
+
+  TrackStateIssue? _issueByKey(List<TrackStateIssue> issues, String key) {
+    for (final issue in issues) {
+      if (issue.key == key) {
+        return issue;
+      }
+    }
+    return null;
+  }
+
+  TrackStateIssue _fallbackSelectedIssue(List<TrackStateIssue> issues) =>
+      _firstNonEpicNonArchivedIssue(issues) ??
+      _firstFallbackCandidateIssue(issues);
+
+  TrackStateIssue _firstFallbackCandidateIssue(List<TrackStateIssue> issues) =>
+      _firstNonEpicIssue(issues) ??
+      _firstNonArchivedIssue(issues) ??
+      issues.first;
+
+  TrackStateIssue? _firstNonEpicNonArchivedIssue(List<TrackStateIssue> issues) =>
+      issues.where(_isNonEpicNonArchivedIssue).firstOrNull;
+
+  bool _isNonEpicNonArchivedIssue(TrackStateIssue issue) =>
+      !issue.isEpic && !issue.isArchived;
+
+  TrackStateIssue? _firstNonEpicIssue(List<TrackStateIssue> issues) =>
+      issues.where((issue) => !issue.isEpic).firstOrNull;
+
+  TrackStateIssue? _firstNonArchivedIssue(List<TrackStateIssue> issues) =>
+      issues.where((issue) => !issue.isArchived).firstOrNull;
 
   TrackerStartupRecovery? _startupRecoveryFrom(Object error) {
     if (error is GitHubRateLimitException) {
@@ -2470,9 +2819,12 @@ class TrackerViewModel extends ChangeNotifier {
     required String branch,
     required String localRepositoryLabel,
   }) async {
-    final normalizedRepository = configuredRepository.trim();
-    if (_looksLikeHostedRepository(normalizedRepository)) {
-      return (repository: normalizedRepository, branch: branch);
+    final configuredTarget = _hostedTargetIfLooksHosted(
+      configuredRepository.trim(),
+      branch: branch,
+    );
+    if (configuredTarget != null) {
+      return configuredTarget;
     }
 
     final hostedWorkspace = await _resolveHostedWorkspaceForLocalAccess(
@@ -2485,9 +2837,15 @@ class TrackerViewModel extends ChangeNotifier {
       );
     }
 
-    final normalizedLocalRepositoryLabel = localRepositoryLabel.trim();
-    if (_looksLikeHostedRepository(normalizedLocalRepositoryLabel)) {
-      return (repository: normalizedLocalRepositoryLabel, branch: branch);
+    return _hostedTargetIfLooksHosted(localRepositoryLabel.trim(), branch: branch);
+  }
+
+  ({String repository, String branch})? _hostedTargetIfLooksHosted(
+    String repository, {
+    required String branch,
+  }) {
+    if (_looksLikeHostedRepository(repository)) {
+      return (repository: repository, branch: branch);
     }
     return null;
   }
@@ -2496,29 +2854,46 @@ class TrackerViewModel extends ChangeNotifier {
     required String branch,
   }) async {
     final state = await _workspaceProfileService.loadState();
-    final hostedProfiles = state.profiles.where((profile) => profile.isHosted);
+    final hostedProfiles = state.profiles
+        .where((profile) => profile.isHosted)
+        .toList();
     if (hostedProfiles.isEmpty) {
       return null;
     }
 
     final normalizedBranch = branch.trim();
-    if (normalizedBranch.isNotEmpty) {
-      for (final profile in hostedProfiles) {
-        if (profile.normalizedWriteBranch == normalizedBranch ||
-            profile.normalizedDefaultBranch == normalizedBranch) {
-          return profile;
-        }
+    if (normalizedBranch.isEmpty) {
+      return hostedProfiles.first;
+    }
+    return _hostedWorkspaceMatchingBranch(hostedProfiles, normalizedBranch);
+  }
+
+  WorkspaceProfile _hostedWorkspaceMatchingBranch(
+    List<WorkspaceProfile> profiles,
+    String branch,
+  ) {
+    for (final profile in profiles) {
+      if (_profileMatchesBranch(profile, branch)) {
+        return profile;
       }
     }
-    return hostedProfiles.first;
+    return profiles.first;
   }
+
+  bool _profileMatchesBranch(WorkspaceProfile profile, String branch) =>
+      profile.normalizedWriteBranch == branch ||
+      profile.normalizedDefaultBranch == branch;
 
   bool _looksLikeHostedRepository(String repository) {
     final normalizedRepository = repository.trim();
     if (normalizedRepository.isEmpty || normalizedRepository.startsWith('/')) {
       return false;
     }
-    final segments = normalizedRepository.split('/');
+    return _hasHostedRepositoryShape(normalizedRepository);
+  }
+
+  bool _hasHostedRepositoryShape(String repository) {
+    final segments = repository.split('/');
     return segments.length == 2 &&
         segments.every((segment) => segment.trim().isNotEmpty);
   }
@@ -2803,10 +3178,11 @@ class TrackerViewModel extends ChangeNotifier {
         changedDomains.contains(WorkspaceSyncDomain.repositoryIndex);
     final previousSelectedIssueKey = _selectedIssue?.key;
     final selectedIssueRemovedFromWorkspace =
-        shouldClearMissingSelection &&
-        previousSelectedIssueKey != null &&
-        snapshot != null &&
-        !snapshot.issues.any((issue) => issue.key == previousSelectedIssueKey);
+        _wasSelectedIssueRemovedFromWorkspace(
+          shouldClearMissingSelection: shouldClearMissingSelection,
+          previousSelectedIssueKey: previousSelectedIssueKey,
+          snapshot: snapshot,
+        );
     if (snapshot != null) {
       await _applyReloadedSnapshot(
         snapshot,
@@ -2814,16 +3190,14 @@ class TrackerViewModel extends ChangeNotifier {
         preferredSelectedIssueKey: _selectedIssue?.key,
         fallbackWhenMissing: !shouldClearMissingSelection,
       );
-      if (changedDomains.contains(WorkspaceSyncDomain.projectMeta) ||
-          changedDomains.contains(WorkspaceSyncDomain.issueSummaries) ||
-          changedDomains.contains(WorkspaceSyncDomain.repositoryIndex)) {
+      if (_workspaceSyncTouchesIssueData(changedDomains)) {
         await _refreshSearchResultsAfterMutation(
           preferLoadedSnapshot: true,
           retainSelectionWhenMissing: false,
         );
         if (selectedIssueRemovedFromWorkspace) {
           _message = TrackerMessage.selectedIssueUnavailable(
-            issueKey: previousSelectedIssueKey,
+            issueKey: previousSelectedIssueKey!,
           );
         }
       }
@@ -2849,6 +3223,23 @@ class TrackerViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  bool _wasSelectedIssueRemovedFromWorkspace({
+    required bool shouldClearMissingSelection,
+    required String? previousSelectedIssueKey,
+    required TrackerSnapshot? snapshot,
+  }) {
+    if (!shouldClearMissingSelection || previousSelectedIssueKey == null) {
+      return false;
+    }
+    return snapshot != null &&
+        !snapshot.issues.any((issue) => issue.key == previousSelectedIssueKey);
+  }
+
+  bool _workspaceSyncTouchesIssueData(Set<WorkspaceSyncDomain> changedDomains) =>
+      changedDomains.contains(WorkspaceSyncDomain.projectMeta) ||
+      changedDomains.contains(WorkspaceSyncDomain.issueSummaries) ||
+      changedDomains.contains(WorkspaceSyncDomain.repositoryIndex);
+
   Future<void> _hydrateSelectedIssueForWorkspaceSync(
     WorkspaceSyncResult result,
   ) async {
@@ -2858,68 +3249,42 @@ class TrackerViewModel extends ChangeNotifier {
         repository is! ProviderBackedTrackStateRepository) {
       return;
     }
-    final scopes = <IssueHydrationScope>{};
-    if (_syncChangeAppliesToIssue(
-      result.domains[WorkspaceSyncDomain.comments],
-      currentIssue.key,
-    )) {
-      scopes.add(IssueHydrationScope.comments);
-    }
-    if (_syncChangeAppliesToIssue(
-      result.domains[WorkspaceSyncDomain.attachments],
-      currentIssue.key,
-    )) {
-      scopes.add(IssueHydrationScope.attachments);
-    }
+    final scopes = _workspaceSyncHydrationScopes(result, currentIssue.key);
     if (scopes.isEmpty) {
       return;
     }
-    final hydrationContextToken = _captureIssueHydrationContext();
     for (final scope in scopes) {
       _clearIssueDeferredError(
         currentIssue.key,
         _deferredSectionForScope(scope),
       );
     }
-    try {
-      final hydrated = await repository.hydrateIssue(
-        currentIssue,
-        scopes: scopes,
-        force: true,
-      );
-      if (!_shouldApplyHydratedIssueRefresh(
-        hydrationContextToken: hydrationContextToken,
-        issueKey: currentIssue.key,
-      )) {
-        return;
-      }
-      _applyTargetedIssueRefresh(hydrated);
-      _refreshSearchResultsFromLoadedSnapshot(_snapshot!);
-    } on TrackStatePartialHydrationException catch (error) {
-      if (!_shouldApplyHydratedIssueRefresh(
-        hydrationContextToken: hydrationContextToken,
-        issueKey: currentIssue.key,
-      )) {
-        return;
-      }
-      _applyTargetedIssueRefresh(error.partialIssue);
-      _refreshSearchResultsFromLoadedSnapshot(_snapshot!);
-      for (final failedScope in error.failedScopes) {
-        _setIssueDeferredError(
-          currentIssue.key,
-          _deferredSectionForScope(failedScope),
-          '$error',
-        );
-      }
-    } on Object catch (error) {
-      for (final scope in scopes) {
-        _setIssueDeferredError(
-          currentIssue.key,
-          _deferredSectionForScope(scope),
-          '$error',
-        );
-      }
+    await _hydrateIssueAndApplyRefresh(
+      currentIssue,
+      repository: repository,
+      scopes: scopes,
+      force: true,
+    );
+  }
+
+  Set<IssueHydrationScope> _workspaceSyncHydrationScopes(
+    WorkspaceSyncResult result,
+    String issueKey,
+  ) {
+    final scopes = <IssueHydrationScope>{};
+    if (_syncChangeAppliesToIssue(
+      result.domains[WorkspaceSyncDomain.comments],
+      issueKey,
+    )) {
+      scopes.add(IssueHydrationScope.comments);
     }
+    if (_syncChangeAppliesToIssue(
+      result.domains[WorkspaceSyncDomain.attachments],
+      issueKey,
+    )) {
+      scopes.add(IssueHydrationScope.attachments);
+    }
+    return scopes;
   }
 
   Future<void> _refreshProjectMetadataForWorkspaceSync() async {
@@ -3052,66 +3417,89 @@ class TrackerViewModel extends ChangeNotifier {
     TrackStateIssue? previousSelectedIssue,
   ) async {
     final currentIssue = _selectedIssue;
-    final repository = _repository;
-    if (previousSelectedIssue == null ||
-        currentIssue == null ||
-        previousSelectedIssue.key != currentIssue.key ||
-        repository is! ProviderBackedTrackStateRepository) {
+    if (!_canRestoreSelectedIssueScopes(previousSelectedIssue, currentIssue)) {
       return;
     }
-    final scopes = <IssueHydrationScope>{
-      for (final scope in IssueHydrationScope.values)
-        if (_isScopeLoaded(previousSelectedIssue, scope) &&
-            !_isScopeLoaded(currentIssue, scope))
-          scope,
-    };
+    final scopes = _missingLoadedScopes(previousSelectedIssue!, currentIssue!);
     if (scopes.isEmpty) {
       return;
     }
-    final hydrationContextToken = _captureIssueHydrationContext();
     for (final scope in scopes) {
       _clearIssueDeferredError(
         currentIssue.key,
         _deferredSectionForScope(scope),
       );
     }
-    try {
-      final hydrated = await repository.hydrateIssue(
-        currentIssue,
-        scopes: scopes,
-      );
-      if (!_shouldApplyHydratedIssueRefresh(
-        hydrationContextToken: hydrationContextToken,
-        issueKey: currentIssue.key,
-      )) {
-        return;
-      }
-      _applyTargetedIssueRefresh(hydrated);
-      _refreshSearchResultsFromLoadedSnapshot(_snapshot!);
-    } on TrackStatePartialHydrationException catch (error) {
-      if (!_shouldApplyHydratedIssueRefresh(
-        hydrationContextToken: hydrationContextToken,
-        issueKey: currentIssue.key,
-      )) {
-        return;
-      }
-      _applyTargetedIssueRefresh(error.partialIssue);
-      _refreshSearchResultsFromLoadedSnapshot(_snapshot!);
-      for (final failedScope in error.failedScopes) {
-        _setIssueDeferredError(
-          currentIssue.key,
-          _deferredSectionForScope(failedScope),
-          '$error',
-        );
-      }
-    } on Object catch (error) {
-      for (final scope in scopes) {
-        _setIssueDeferredError(
-          currentIssue.key,
-          _deferredSectionForScope(scope),
-          '$error',
-        );
-      }
-    }
+    await _hydrateIssueAndApplyRefresh(
+      currentIssue,
+      repository: _repository as ProviderBackedTrackStateRepository,
+      scopes: scopes,
+    );
   }
+
+  bool _canRestoreSelectedIssueScopes(
+    TrackStateIssue? previousSelectedIssue,
+    TrackStateIssue? currentIssue,
+  ) {
+    final repository = _repository;
+    return previousSelectedIssue != null &&
+        currentIssue != null &&
+        previousSelectedIssue.key == currentIssue.key &&
+        repository is ProviderBackedTrackStateRepository;
+  }
+
+  Set<IssueHydrationScope> _missingLoadedScopes(
+    TrackStateIssue previousSelectedIssue,
+    TrackStateIssue currentIssue,
+  ) {
+    return <IssueHydrationScope>{
+      for (final scope in IssueHydrationScope.values)
+        if (_isScopeLoaded(previousSelectedIssue, scope) &&
+            !_isScopeLoaded(currentIssue, scope))
+          scope,
+    };
+  }
+}
+
+/// Validated, normalized inputs for [TrackerViewModel.saveIssueEdits] plus
+/// the computed field diff against the issue's current snapshot state.
+class _PreparedIssueEdits {
+  _PreparedIssueEdits({
+    required this.snapshot,
+    required this.currentIssue,
+    required this.request,
+    required this.normalizedSummary,
+    required this.normalizedDescription,
+    required this.normalizedAssignee,
+    required this.normalizedLabels,
+    required this.normalizedComponents,
+    required this.normalizedFixVersions,
+    required this.normalizedParentKey,
+    required this.normalizedEpicKey,
+    required this.normalizedTransitionStatusId,
+    required this.normalizedEffectiveResolutionId,
+    required this.fields,
+    required this.hierarchyChanged,
+    required this.transitionChanged,
+  });
+
+  final TrackerSnapshot snapshot;
+  final TrackStateIssue currentIssue;
+  final IssueEditRequest request;
+  final String normalizedSummary;
+  final String normalizedDescription;
+  final String? normalizedAssignee;
+  final List<String> normalizedLabels;
+  final List<String> normalizedComponents;
+  final List<String> normalizedFixVersions;
+  final String? normalizedParentKey;
+  final String? normalizedEpicKey;
+  final String? normalizedTransitionStatusId;
+  final String? normalizedEffectiveResolutionId;
+  final Map<String, Object?> fields;
+  final bool hierarchyChanged;
+  final bool transitionChanged;
+
+  bool get isNoOp =>
+      fields.isEmpty && !hierarchyChanged && !transitionChanged;
 }

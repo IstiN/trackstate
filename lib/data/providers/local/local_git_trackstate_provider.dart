@@ -277,6 +277,19 @@ class LocalGitTrackStateProvider
     if (previousState == null) {
       return RepositorySyncCheck(state: currentState);
     }
+    final delta = await _syncDelta(previousState, currentState);
+    return RepositorySyncCheck(
+      state: currentState,
+      signals: delta.signals,
+      changedPaths: delta.changedPaths,
+    );
+  }
+
+  Future<({Set<WorkspaceSyncSignal> signals, Set<String> changedPaths})>
+  _syncDelta(
+    RepositorySyncState previousState,
+    RepositorySyncState currentState,
+  ) async {
     final signals = <WorkspaceSyncSignal>{};
     final changedPaths = <String>{};
     if (previousState.repositoryRevision != currentState.repositoryRevision) {
@@ -293,11 +306,7 @@ class LocalGitTrackStateProvider
       signals.add(WorkspaceSyncSignal.localWorktree);
       changedPaths.addAll(await _worktreeChangedPaths());
     }
-    return RepositorySyncCheck(
-      state: currentState,
-      signals: signals,
-      changedPaths: changedPaths,
-    );
+    return (signals: signals, changedPaths: changedPaths);
   }
 
   @override
@@ -460,9 +469,7 @@ class LocalGitTrackStateProvider
     String previous,
     String current,
   ) async {
-    if (previous.trim().isEmpty ||
-        current.trim().isEmpty ||
-        previous.trim() == current.trim()) {
+    if (_isMissingOrUnchangedRevision(previous, current)) {
       return const <String>{};
     }
     final result = await _runGit([
@@ -477,6 +484,11 @@ class LocalGitTrackStateProvider
     ).map((line) => line.trim()).where((line) => line.isNotEmpty).toSet();
   }
 
+  bool _isMissingOrUnchangedRevision(String previous, String current) =>
+      previous.trim().isEmpty ||
+      current.trim().isEmpty ||
+      previous.trim() == current.trim();
+
   Future<Set<String>> _worktreeChangedPaths() async {
     final result = await _runGit([
       'status',
@@ -485,26 +497,35 @@ class LocalGitTrackStateProvider
     ]);
     final paths = <String>{};
     for (final line in LineSplitter.split(result.stdout)) {
-      final normalized = line.trimRight();
-      if (normalized.length < 4) {
-        continue;
-      }
-      final rawPath = normalized.substring(3).trim();
-      if (rawPath.contains(' -> ')) {
-        final parts = rawPath.split(' -> ');
-        for (final part in parts) {
-          final value = part.trim();
-          if (value.isNotEmpty) {
-            paths.add(value);
-          }
-        }
-        continue;
-      }
-      if (rawPath.isNotEmpty) {
-        paths.add(rawPath);
+      final rawPath = _worktreeRawPathFromStatusLine(line);
+      if (rawPath != null) {
+        _addWorktreeChangedPath(paths, rawPath);
       }
     }
     return paths;
+  }
+
+  String? _worktreeRawPathFromStatusLine(String line) {
+    final normalized = line.trimRight();
+    if (normalized.length < 4) {
+      return null;
+    }
+    return normalized.substring(3).trim();
+  }
+
+  void _addWorktreeChangedPath(Set<String> paths, String rawPath) {
+    if (rawPath.contains(' -> ')) {
+      paths.addAll(
+        rawPath
+            .split(' -> ')
+            .map((part) => part.trim())
+            .where((part) => part.isNotEmpty),
+      );
+      return;
+    }
+    if (rawPath.isNotEmpty) {
+      paths.add(rawPath);
+    }
   }
 
   Future<_LocalReleaseAttachmentCapability> _releaseAttachmentCapability({
@@ -786,17 +807,39 @@ class LocalGitTrackStateProvider
       await tempFile.rename(targetFile.path);
       return;
     } on FileSystemException {
-      if (await targetFile.exists()) {
-        await targetFile.rename(backupFile.path);
-      }
-      try {
-        await tempFile.rename(targetFile.path);
-      } on Object {
-        if (await backupFile.exists()) {
-          await backupFile.rename(targetFile.path);
-        }
-        rethrow;
-      }
+      await _replaceFileViaBackup(
+        tempFile: tempFile,
+        targetFile: targetFile,
+        backupFile: backupFile,
+      );
+    }
+  }
+
+  Future<void> _replaceFileViaBackup({
+    required File tempFile,
+    required File targetFile,
+    required File backupFile,
+  }) async {
+    if (await targetFile.exists()) {
+      await targetFile.rename(backupFile.path);
+    }
+    try {
+      await tempFile.rename(targetFile.path);
+    } on Object {
+      await _restoreTargetFileFromBackup(
+        backupFile: backupFile,
+        targetFile: targetFile,
+      );
+      rethrow;
+    }
+  }
+
+  Future<void> _restoreTargetFileFromBackup({
+    required File backupFile,
+    required File targetFile,
+  }) async {
+    if (await backupFile.exists()) {
+      await backupFile.rename(targetFile.path);
     }
   }
 

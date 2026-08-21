@@ -342,31 +342,7 @@ mixin _TrackStateRepositoryMutations {
     final snapshot = _snapshot ?? await loadSnapshot();
     final permission = await _provider.getPermission();
     final attachmentStorage = snapshot.project.attachmentStorage;
-    if (attachmentStorage.mode == AttachmentStorageMode.githubReleases) {
-      final githubReleases = attachmentStorage.githubReleases;
-      if (githubReleases == null || githubReleases.tagPrefix.trim().isEmpty) {
-        throw const TrackStateRepositoryException(
-          'GitHub Releases attachment storage requires a non-empty tag prefix.',
-        );
-      }
-      if (!permission.supportsReleaseAttachmentWrites &&
-          !(permission.canManageAttachments &&
-              _provider.providerType == ProviderType.github)) {
-        throw TrackStateRepositoryException(
-          permission.releaseAttachmentWriteFailureReason?.trim().isNotEmpty ==
-                  true
-              ? permission.releaseAttachmentWriteFailureReason!.trim()
-              : 'GitHub Releases attachment storage requires GitHub '
-                    'authentication/configuration that supports release '
-                    'uploads. This repository session cannot upload '
-                    'release-backed attachments.',
-        );
-      }
-    } else if (!permission.canManageAttachments) {
-      throw const TrackStateRepositoryException(
-        'This repository session does not allow attachment uploads.',
-      );
-    }
+    _assertAttachmentUploadPermission(attachmentStorage, permission);
     final normalizedName = name.trim();
     if (normalizedName.isEmpty) {
       throw const TrackStateRepositoryException(
@@ -379,6 +355,92 @@ mixin _TrackStateRepositoryMutations {
       );
     }
 
+    final currentIssue = await _hydratedAttachmentTarget(issue, snapshot);
+    final writeBranch = await _provider.resolveWriteBranch();
+    final plan = await _resolveAttachmentUploadPlan(
+      currentIssue: currentIssue,
+      attachmentStorage: attachmentStorage,
+      permission: permission,
+      normalizedName: normalizedName,
+      sourceName: sourceName,
+      writeBranch: writeBranch,
+    );
+    if (plan.prefersReleaseStorage && plan.githubReleases != null) {
+      return _uploadReleaseAttachment(
+        plan: plan,
+        attachmentStorage: attachmentStorage,
+        currentIssue: currentIssue,
+        normalizedName: normalizedName,
+        sourceName: sourceName,
+        bytes: bytes,
+        permission: permission,
+        writeBranch: writeBranch,
+      );
+    }
+    return _uploadRepositoryAttachment(
+      plan: plan,
+      currentIssue: currentIssue,
+      normalizedName: normalizedName,
+      bytes: bytes,
+      permission: permission,
+      writeBranch: writeBranch,
+    );
+  }
+
+  void _assertAttachmentUploadPermission(
+    ProjectAttachmentStorageSettings attachmentStorage,
+    RepositoryPermission permission,
+  ) {
+    if (attachmentStorage.mode == AttachmentStorageMode.githubReleases) {
+      _requireReleaseTagPrefix(attachmentStorage.githubReleases);
+      _assertReleaseUploadPermission(permission);
+      return;
+    }
+    if (!permission.canManageAttachments) {
+      throw const TrackStateRepositoryException(
+        'This repository session does not allow attachment uploads.',
+      );
+    }
+  }
+
+  void _requireReleaseTagPrefix(
+    GitHubReleasesAttachmentStorageSettings? githubReleases,
+  ) {
+    if (githubReleases == null || githubReleases.tagPrefix.trim().isEmpty) {
+      throw const TrackStateRepositoryException(
+        'GitHub Releases attachment storage requires a non-empty tag prefix.',
+      );
+    }
+  }
+
+  void _assertReleaseUploadPermission(RepositoryPermission permission) {
+    if (permission.supportsReleaseAttachmentWrites) {
+      return;
+    }
+    if (permission.canManageAttachments &&
+        _provider.providerType == ProviderType.github) {
+      return;
+    }
+    throw TrackStateRepositoryException(
+      _releaseUploadFailureMessage(permission),
+    );
+  }
+
+  String _releaseUploadFailureMessage(RepositoryPermission permission) {
+    final reason = permission.releaseAttachmentWriteFailureReason?.trim();
+    if (reason != null && reason.isNotEmpty) {
+      return reason;
+    }
+    return 'GitHub Releases attachment storage requires GitHub '
+        'authentication/configuration that supports release '
+        'uploads. This repository session cannot upload '
+        'release-backed attachments.';
+  }
+
+  Future<TrackStateIssue> _hydratedAttachmentTarget(
+    TrackStateIssue issue,
+    TrackerSnapshot snapshot,
+  ) async {
     var currentIssue = snapshot.issues.firstWhere(
       (candidate) => candidate.key == issue.key,
       orElse: () => issue,
@@ -389,6 +451,17 @@ mixin _TrackStateRepositoryMutations {
         scopes: const {IssueHydrationScope.attachments},
       );
     }
+    return currentIssue;
+  }
+
+  Future<_AttachmentUploadPlan> _resolveAttachmentUploadPlan({
+    required TrackStateIssue currentIssue,
+    required ProjectAttachmentStorageSettings attachmentStorage,
+    required RepositoryPermission permission,
+    required String normalizedName,
+    required String? sourceName,
+    required String writeBranch,
+  }) async {
     final attachmentPath = _repository.resolveIssueAttachmentPath(
       currentIssue,
       normalizedName,
@@ -401,12 +474,6 @@ mixin _TrackStateRepositoryMutations {
         attachmentStorage.mode == AttachmentStorageMode.repositoryPath &&
         existingAttachment?.storageBackend ==
             AttachmentStorageMode.repositoryPath;
-    final preserveRepositoryPathReplacement =
-        attachmentStorage.mode == AttachmentStorageMode.githubReleases &&
-        !permission.supportsReleaseAttachmentWrites &&
-        existingAttachment?.storageBackend ==
-            AttachmentStorageMode.repositoryPath;
-    final writeBranch = await _provider.resolveWriteBranch();
     final attachmentMetadataPath = _attachmentMetadataPath(
       _issueRoot(currentIssue.storagePath),
     );
@@ -427,14 +494,50 @@ mixin _TrackStateRepositoryMutations {
       blobPaths: _snapshotBlobPaths,
     );
     final lfsTracked = await _provider.isLfsTracked(attachmentPath);
+    final storagePreference = _resolveAttachmentStoragePreference(
+      attachmentStorage: attachmentStorage,
+      existingAttachment: existingAttachment,
+      permission: permission,
+      lfsTracked: lfsTracked,
+      replacesRepositoryPathAttachment: replacesRepositoryPathAttachment,
+    );
+    return _AttachmentUploadPlan(
+      attachmentPath: attachmentPath,
+      attachmentMetadataPath: attachmentMetadataPath,
+      existingAttachment: existingAttachment,
+      existingRevision: existingRevision,
+      metadataRevision: metadataRevision,
+      lfsTracked: lfsTracked,
+      replacesRepositoryPathAttachment: replacesRepositoryPathAttachment,
+      prefersReleaseStorage: storagePreference.prefersReleaseStorage,
+      githubReleases: storagePreference.githubReleases,
+    );
+  }
+
+  ({
+    bool prefersReleaseStorage,
+    GitHubReleasesAttachmentStorageSettings? githubReleases,
+  })
+  _resolveAttachmentStoragePreference({
+    required ProjectAttachmentStorageSettings attachmentStorage,
+    required IssueAttachment? existingAttachment,
+    required RepositoryPermission permission,
+    required bool lfsTracked,
+    required bool replacesRepositoryPathAttachment,
+  }) {
     final shouldMigrateHostedLfsReplacementToReleaseStorage =
-        attachmentStorage.mode == AttachmentStorageMode.repositoryPath &&
+        _shouldMigrateLfsReplacementToReleaseStorage(
+          attachmentStorage: attachmentStorage,
+          existingAttachment: existingAttachment,
+          lfsTracked: lfsTracked,
+          replacesRepositoryPathAttachment: replacesRepositoryPathAttachment,
+          permission: permission,
+        );
+    final preserveRepositoryPathReplacement =
+        attachmentStorage.mode == AttachmentStorageMode.githubReleases &&
+        !permission.supportsReleaseAttachmentWrites &&
         existingAttachment?.storageBackend ==
-            AttachmentStorageMode.repositoryPath &&
-        lfsTracked &&
-        !replacesRepositoryPathAttachment &&
-        permission.attachmentUploadMode == AttachmentUploadMode.noLfs &&
-        permission.supportsReleaseAttachmentWrites;
+            AttachmentStorageMode.repositoryPath;
     final prefersReleaseStorage =
         !preserveRepositoryPathReplacement &&
         (attachmentStorage.mode == AttachmentStorageMode.githubReleases ||
@@ -449,188 +552,331 @@ mixin _TrackStateRepositoryMutations {
                     GitHubReleasesAttachmentStorageSettings.defaultTagPrefix,
               )
             : null);
-    if (prefersReleaseStorage && githubReleases != null) {
-      if (!permission.supportsReleaseAttachmentWrites) {
-        if (attachmentStorage.mode != AttachmentStorageMode.githubReleases) {
-          throw TrackStateRepositoryException(
-            'This repository session cannot replace ${existingAttachment?.name ?? normalizedName} '
-            'because hosted GitHub Releases attachment writes are unavailable.',
+    return (
+      prefersReleaseStorage: prefersReleaseStorage,
+      githubReleases: githubReleases,
+    );
+  }
+
+  bool _shouldMigrateLfsReplacementToReleaseStorage({
+    required ProjectAttachmentStorageSettings attachmentStorage,
+    required IssueAttachment? existingAttachment,
+    required bool lfsTracked,
+    required bool replacesRepositoryPathAttachment,
+    required RepositoryPermission permission,
+  }) =>
+      attachmentStorage.mode == AttachmentStorageMode.repositoryPath &&
+      existingAttachment?.storageBackend ==
+          AttachmentStorageMode.repositoryPath &&
+      lfsTracked &&
+      !replacesRepositoryPathAttachment &&
+      permission.attachmentUploadMode == AttachmentUploadMode.noLfs &&
+      permission.supportsReleaseAttachmentWrites;
+  Future<TrackStateIssue> _uploadReleaseAttachment({
+    required _AttachmentUploadPlan plan,
+    required ProjectAttachmentStorageSettings attachmentStorage,
+    required TrackStateIssue currentIssue,
+    required String normalizedName,
+    required String? sourceName,
+    required Uint8List bytes,
+    required RepositoryPermission permission,
+    required String writeBranch,
+  }) async {
+    final githubReleases = plan.githubReleases!;
+    if (!permission.supportsReleaseAttachmentWrites) {
+      return _queueReleaseAttachmentUpload(
+        plan: plan,
+        attachmentStorage: attachmentStorage,
+        currentIssue: currentIssue,
+        normalizedName: normalizedName,
+        sourceName: sourceName,
+        bytes: bytes,
+        writeBranch: writeBranch,
+      );
+    }
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    final author = _defaultAuthor(_session.resolvedUserIdentity);
+    final release = await _writeReleaseAsset(
+      plan: plan,
+      githubReleases: githubReleases,
+      currentIssue: currentIssue,
+      bytes: bytes,
+      writeBranch: writeBranch,
+    );
+    final updatedAttachment = IssueAttachment(
+      id: plan.attachmentPath,
+      name: normalizedName,
+      mediaType: _mediaTypeForPath(plan.attachmentPath),
+      sizeBytes: bytes.length,
+      author: author,
+      createdAt: timestamp,
+      storagePath: plan.attachmentPath,
+      revisionOrOid: release.writeResult.assetId,
+      storageBackend: AttachmentStorageMode.githubReleases,
+      githubReleaseTag: release.writeResult.releaseTag,
+      githubReleaseAssetName: release.writeResult.assetName,
+    );
+    final updatedAttachments = _attachmentsWithReplacement(
+      currentIssue.attachments,
+      plan.attachmentPath,
+      updatedAttachment,
+    );
+    final metadataWriteResult = await _writeReleaseAttachmentMetadata(
+      plan: plan,
+      githubReleases: githubReleases,
+      currentIssue: currentIssue,
+      writeBranch: writeBranch,
+      updatedAttachments: updatedAttachments,
+      release: release,
+    );
+    _snapshotArtifactRevisions[plan.attachmentMetadataPath] =
+        metadataWriteResult.revision;
+    _snapshotBlobPaths = {..._snapshotBlobPaths, plan.attachmentMetadataPath};
+    final updatedIssue = currentIssue.copyWith(
+      hasAttachmentsLoaded: true,
+      attachments: updatedAttachments,
+    );
+    _replaceCachedIssue(updatedIssue);
+    _repository.markHostedTreeStale();
+    return updatedIssue;
+  }
+
+  Future<TrackStateIssue> _queueReleaseAttachmentUpload({
+    required _AttachmentUploadPlan plan,
+    required ProjectAttachmentStorageSettings attachmentStorage,
+    required TrackStateIssue currentIssue,
+    required String normalizedName,
+    required String? sourceName,
+    required Uint8List bytes,
+    required String writeBranch,
+  }) async {
+    if (attachmentStorage.mode != AttachmentStorageMode.githubReleases) {
+      throw TrackStateRepositoryException(
+        'This repository session cannot replace ${plan.existingAttachment?.name ?? normalizedName} '
+        'because hosted GitHub Releases attachment writes are unavailable.',
+      );
+    }
+    final inboxPath = _releaseAttachmentInboxPath(
+      issue: currentIssue,
+      fileName: resolveAttachmentStorageName(
+        normalizedName,
+        sourceName: sourceName,
+      ),
+    );
+    final existingInboxRevision = await _existingRevision(
+      path: inboxPath,
+      ref: writeBranch,
+      blobPaths: _snapshotBlobPaths,
+    );
+    final inboxWriteResult = await _provider.writeAttachment(
+      RepositoryAttachmentWriteRequest(
+        path: inboxPath,
+        bytes: bytes,
+        message: 'Queue release attachment upload for ${currentIssue.key}',
+        branch: writeBranch,
+        expectedRevision: existingInboxRevision,
+      ),
+    );
+    _snapshotArtifactRevisions[inboxPath] = inboxWriteResult.revision;
+    _snapshotBlobPaths = {..._snapshotBlobPaths, inboxPath};
+    final updatedIssue = currentIssue.copyWith(hasAttachmentsLoaded: true);
+    _replaceCachedIssue(updatedIssue);
+    return updatedIssue;
+  }
+
+  Future<({
+    RepositoryReleaseAttachmentStore releaseStore,
+    RepositoryReleaseAttachmentWriteResult writeResult,
+    String assetName,
+    String releaseTag,
+    IssueAttachment? previousReleaseAttachment,
+    RepositoryAttachment? rollbackAttachment,
+    Set<String> releaseAssetNames,
+  })>
+  _writeReleaseAsset({
+    required _AttachmentUploadPlan plan,
+    required GitHubReleasesAttachmentStorageSettings githubReleases,
+    required TrackStateIssue currentIssue,
+    required Uint8List bytes,
+    required String writeBranch,
+  }) async {
+    final releaseStore = switch (_provider) {
+      final RepositoryReleaseAttachmentStore supported => supported,
+      _ => throw const TrackStateRepositoryException(
+        'This repository provider does not support GitHub Releases '
+        'attachment uploads.',
+      ),
+    };
+    final existingReleaseAttachment =
+        plan.existingAttachment?.storageBackend ==
+            AttachmentStorageMode.githubReleases
+        ? plan.existingAttachment
+        : null;
+    final releaseTag =
+        existingReleaseAttachment?.githubReleaseTag ??
+        githubReleases.releaseTagForIssue(currentIssue.key);
+    final assetName =
+        existingReleaseAttachment?.githubReleaseAssetName ??
+        plan.attachmentPath.split('/').last;
+    final releaseAssetNames = _releaseAssetNamesForIssue(currentIssue, releaseTag);
+    final previousReleaseAttachment = _previousReleaseAttachmentFor(
+      currentIssue,
+      plan.attachmentPath,
+      releaseTag,
+    );
+    final rollbackAttachment = previousReleaseAttachment == null
+        ? null
+        : await releaseStore.readReleaseAttachment(
+            RepositoryReleaseAttachmentReadRequest(
+              releaseTag: previousReleaseAttachment.githubReleaseTag!,
+              assetName:
+                  previousReleaseAttachment.githubReleaseAssetName ??
+                  previousReleaseAttachment.name,
+              assetId: previousReleaseAttachment.revisionOrOid,
+            ),
           );
-        }
-        final inboxPath = _releaseAttachmentInboxPath(
-          issue: currentIssue,
-          fileName: resolveAttachmentStorageName(
-            normalizedName,
-            sourceName: sourceName,
-          ),
-        );
-        final existingInboxRevision = await _existingRevision(
-          path: inboxPath,
-          ref: writeBranch,
-          blobPaths: _snapshotBlobPaths,
-        );
-        final inboxWriteResult = await _provider.writeAttachment(
-          RepositoryAttachmentWriteRequest(
-            path: inboxPath,
-            bytes: bytes,
-            message: 'Queue release attachment upload for ${currentIssue.key}',
+    final writeResult = await releaseStore.writeReleaseAttachment(
+      RepositoryReleaseAttachmentWriteRequest(
+        issueKey: currentIssue.key,
+        releaseTag: releaseTag,
+        releaseTitle: githubReleases.releaseTitleForIssue(currentIssue.key),
+        assetName: assetName,
+        bytes: bytes,
+        mediaType: _mediaTypeForPath(assetName),
+        branch: writeBranch,
+        allowedAssetNames: releaseAssetNames,
+      ),
+    );
+    return (
+      releaseStore: releaseStore,
+      writeResult: writeResult,
+      assetName: assetName,
+      releaseTag: releaseTag,
+      previousReleaseAttachment: previousReleaseAttachment,
+      rollbackAttachment: rollbackAttachment,
+      releaseAssetNames: releaseAssetNames,
+    );
+  }
+
+  Set<String> _releaseAssetNamesForIssue(
+    TrackStateIssue currentIssue,
+    String releaseTag,
+  ) => {
+    for (final attachment in currentIssue.attachments)
+      if (attachment.storageBackend == AttachmentStorageMode.githubReleases &&
+          attachment.githubReleaseTag == releaseTag)
+        attachment.githubReleaseAssetName ?? attachment.name,
+  };
+
+  IssueAttachment? _previousReleaseAttachmentFor(
+    TrackStateIssue currentIssue,
+    String attachmentPath,
+    String releaseTag,
+  ) => currentIssue.attachments
+      .where(
+        (attachment) =>
+            attachment.storagePath == attachmentPath &&
+            attachment.storageBackend == AttachmentStorageMode.githubReleases &&
+            attachment.githubReleaseTag == releaseTag,
+      )
+      .firstOrNull;
+
+  Future<RepositoryWriteResult> _writeReleaseAttachmentMetadata({
+    required _AttachmentUploadPlan plan,
+    required GitHubReleasesAttachmentStorageSettings githubReleases,
+    required TrackStateIssue currentIssue,
+    required String writeBranch,
+    required List<IssueAttachment> updatedAttachments,
+    required ({
+      RepositoryReleaseAttachmentStore releaseStore,
+      RepositoryReleaseAttachmentWriteResult writeResult,
+      String assetName,
+      String releaseTag,
+      IssueAttachment? previousReleaseAttachment,
+      RepositoryAttachment? rollbackAttachment,
+      Set<String> releaseAssetNames,
+    }) release,
+  }) async {
+    return await () async {
+      try {
+        return await _provider.writeTextFile(
+          RepositoryWriteRequest(
+            path: plan.attachmentMetadataPath,
+            content:
+                '${jsonEncode(_attachmentMetadataJson(updatedAttachments))}\n',
+            message: 'Update attachment metadata for ${currentIssue.key}',
             branch: writeBranch,
-            expectedRevision: existingInboxRevision,
+            expectedRevision: plan.metadataRevision,
           ),
         );
-        _snapshotArtifactRevisions[inboxPath] = inboxWriteResult.revision;
-        _snapshotBlobPaths = {..._snapshotBlobPaths, inboxPath};
-        final updatedIssue = currentIssue.copyWith(hasAttachmentsLoaded: true);
-        _replaceCachedIssue(updatedIssue);
-        return updatedIssue;
-      }
-      final releaseStore = switch (_provider) {
-        final RepositoryReleaseAttachmentStore supported => supported,
-        _ => throw const TrackStateRepositoryException(
-          'This repository provider does not support GitHub Releases '
-          'attachment uploads.',
-        ),
-      };
-      final timestamp = DateTime.now().toUtc().toIso8601String();
-      final author = _defaultAuthor(_session.resolvedUserIdentity);
-      final existingReleaseAttachment =
-          existingAttachment?.storageBackend ==
-              AttachmentStorageMode.githubReleases
-          ? existingAttachment
-          : null;
-      final releaseTag =
-          existingReleaseAttachment?.githubReleaseTag ??
-          githubReleases.releaseTagForIssue(currentIssue.key);
-      final assetName =
-          existingReleaseAttachment?.githubReleaseAssetName ??
-          attachmentPath.split('/').last;
-      final releaseAssetNames = {
-        for (final attachment in currentIssue.attachments)
-          if (attachment.storageBackend ==
-                  AttachmentStorageMode.githubReleases &&
-              attachment.githubReleaseTag == releaseTag)
-            attachment.githubReleaseAssetName ?? attachment.name,
-      };
-      final previousReleaseAttachment = currentIssue.attachments
-          .where(
-            (attachment) =>
-                attachment.storagePath == attachmentPath &&
-                attachment.storageBackend ==
-                    AttachmentStorageMode.githubReleases &&
-                attachment.githubReleaseTag == releaseTag,
-          )
-          .firstOrNull;
-      final rollbackAttachment = previousReleaseAttachment == null
-          ? null
-          : await releaseStore.readReleaseAttachment(
-              RepositoryReleaseAttachmentReadRequest(
+      } catch (error, stackTrace) {
+        final previousReleaseAttachment = release.previousReleaseAttachment;
+        final rollbackAttachment = release.rollbackAttachment;
+        try {
+          await release.releaseStore.deleteReleaseAttachment(
+            RepositoryReleaseAttachmentDeleteRequest(
+              releaseTag: release.writeResult.releaseTag,
+              assetId: release.writeResult.assetId,
+              assetName: release.writeResult.assetName,
+            ),
+          );
+          if (previousReleaseAttachment != null &&
+              rollbackAttachment != null) {
+            await release.releaseStore.writeReleaseAttachment(
+              RepositoryReleaseAttachmentWriteRequest(
+                issueKey: currentIssue.key,
                 releaseTag: previousReleaseAttachment.githubReleaseTag!,
+                releaseTitle: githubReleases.releaseTitleForIssue(
+                  currentIssue.key,
+                ),
                 assetName:
                     previousReleaseAttachment.githubReleaseAssetName ??
                     previousReleaseAttachment.name,
-                assetId: previousReleaseAttachment.revisionOrOid,
+                bytes: rollbackAttachment.bytes,
+                mediaType: previousReleaseAttachment.mediaType,
+                branch: writeBranch,
+                allowedAssetNames: release.releaseAssetNames,
               ),
-            );
-      final releaseWriteResult = await releaseStore.writeReleaseAttachment(
-        RepositoryReleaseAttachmentWriteRequest(
-          issueKey: currentIssue.key,
-          releaseTag: releaseTag,
-          releaseTitle: githubReleases.releaseTitleForIssue(currentIssue.key),
-          assetName: assetName,
-          bytes: bytes,
-          mediaType: _mediaTypeForPath(assetName),
-          branch: writeBranch,
-          allowedAssetNames: releaseAssetNames,
-        ),
-      );
-      final updatedAttachment = IssueAttachment(
-        id: attachmentPath,
-        name: normalizedName,
-        mediaType: _mediaTypeForPath(attachmentPath),
-        sizeBytes: bytes.length,
-        author: author,
-        createdAt: timestamp,
-        storagePath: attachmentPath,
-        revisionOrOid: releaseWriteResult.assetId,
-        storageBackend: AttachmentStorageMode.githubReleases,
-        githubReleaseTag: releaseWriteResult.releaseTag,
-        githubReleaseAssetName: releaseWriteResult.assetName,
-      );
-      final updatedAttachments = [
-        for (final candidate in currentIssue.attachments)
-          if (candidate.storagePath == attachmentPath)
-            updatedAttachment
-          else
-            candidate,
-        if (!currentIssue.attachments.any(
-          (candidate) => candidate.storagePath == attachmentPath,
-        ))
-          updatedAttachment,
-      ]..sort(_sortAttachmentsNewestFirst);
-      final metadataWriteResult = await () async {
-        try {
-          return await _provider.writeTextFile(
-            RepositoryWriteRequest(
-              path: attachmentMetadataPath,
-              content:
-                  '${jsonEncode(_attachmentMetadataJson(updatedAttachments))}\n',
-              message: 'Update attachment metadata for ${currentIssue.key}',
-              branch: writeBranch,
-              expectedRevision: metadataRevision,
-            ),
-          );
-        } catch (error, stackTrace) {
-          try {
-            await releaseStore.deleteReleaseAttachment(
-              RepositoryReleaseAttachmentDeleteRequest(
-                releaseTag: releaseWriteResult.releaseTag,
-                assetId: releaseWriteResult.assetId,
-                assetName: releaseWriteResult.assetName,
-              ),
-            );
-            if (previousReleaseAttachment != null &&
-                rollbackAttachment != null) {
-              await releaseStore.writeReleaseAttachment(
-                RepositoryReleaseAttachmentWriteRequest(
-                  issueKey: currentIssue.key,
-                  releaseTag: previousReleaseAttachment.githubReleaseTag!,
-                  releaseTitle: githubReleases.releaseTitleForIssue(
-                    currentIssue.key,
-                  ),
-                  assetName:
-                      previousReleaseAttachment.githubReleaseAssetName ??
-                      previousReleaseAttachment.name,
-                  bytes: rollbackAttachment.bytes,
-                  mediaType: previousReleaseAttachment.mediaType,
-                  branch: writeBranch,
-                  allowedAssetNames: releaseAssetNames,
-                ),
-              );
-            }
-          } catch (rollbackError) {
-            throw TrackStateRepositoryException(
-              'Could not update attachment metadata for ${currentIssue.key} '
-              'after uploading GitHub release asset $assetName. '
-              'Rollback also failed: $rollbackError',
             );
           }
-          Error.throwWithStackTrace(error, stackTrace);
+        } catch (rollbackError) {
+          throw TrackStateRepositoryException(
+            'Could not update attachment metadata for ${currentIssue.key} '
+            'after uploading GitHub release asset ${release.assetName}. '
+            'Rollback also failed: $rollbackError',
+          );
         }
-      }();
-      _snapshotArtifactRevisions[attachmentMetadataPath] =
-          metadataWriteResult.revision;
-      _snapshotBlobPaths = {..._snapshotBlobPaths, attachmentMetadataPath};
-      final updatedIssue = currentIssue.copyWith(
-        hasAttachmentsLoaded: true,
-        attachments: updatedAttachments,
-      );
-      _replaceCachedIssue(updatedIssue);
-      _repository.markHostedTreeStale();
-      return updatedIssue;
-    }
-    if (lfsTracked &&
+        Error.throwWithStackTrace(error, stackTrace);
+      }
+    }();
+  }
+
+  List<IssueAttachment> _attachmentsWithReplacement(
+    List<IssueAttachment> attachments,
+    String attachmentPath,
+    IssueAttachment updatedAttachment,
+  ) => [
+    for (final candidate in attachments)
+      if (candidate.storagePath == attachmentPath)
+        updatedAttachment
+      else
+        candidate,
+    if (!attachments.any(
+      (candidate) => candidate.storagePath == attachmentPath,
+    ))
+      updatedAttachment,
+  ]..sort(_sortAttachmentsNewestFirst);
+  Future<TrackStateIssue> _uploadRepositoryAttachment({
+    required _AttachmentUploadPlan plan,
+    required TrackStateIssue currentIssue,
+    required String normalizedName,
+    required Uint8List bytes,
+    required RepositoryPermission permission,
+    required String writeBranch,
+  }) async {
+    if (plan.lfsTracked &&
         permission.attachmentUploadMode == AttachmentUploadMode.noLfs &&
-        !replacesRepositoryPathAttachment) {
+        !plan.replacesRepositoryPathAttachment) {
       throw const TrackStateRepositoryException(
         'This repository session is download-only for Git LFS attachments.',
       );
@@ -640,74 +886,56 @@ mixin _TrackStateRepositoryMutations {
     final author = _defaultAuthor(_session.resolvedUserIdentity);
     final attachmentWriteResult = await _provider.writeAttachment(
       RepositoryAttachmentWriteRequest(
-        path: attachmentPath,
+        path: plan.attachmentPath,
         bytes: bytes,
         message: 'Upload attachment to ${currentIssue.key}',
         branch: writeBranch,
-        expectedRevision: existingRevision,
-        allowLfsTrackedWrite: replacesRepositoryPathAttachment,
+        expectedRevision: plan.existingRevision,
+        allowLfsTrackedWrite: plan.replacesRepositoryPathAttachment,
       ),
     );
-    RepositoryAttachment persistedAttachmentArtifact;
-    const maxReadAttempts = 5;
-    for (var readAttempt = 0; ; readAttempt++) {
-      persistedAttachmentArtifact = await _provider.readAttachment(
-        attachmentPath,
-        ref: writeBranch,
-      );
-      if (persistedAttachmentArtifact.bytes.length == bytes.length) {
-        break;
-      }
-      if (readAttempt >= maxReadAttempts - 1) {
-        throw TrackStateRepositoryException(
-          'Stored attachment size ${persistedAttachmentArtifact.bytes.length} bytes '
-          'does not match uploaded size ${bytes.length} bytes for $attachmentPath.',
-        );
-      }
-      await Future.delayed(const Duration(milliseconds: 400));
-    }
-    _snapshotArtifactRevisions[attachmentPath] = attachmentWriteResult.revision;
+    final persistedAttachmentArtifact = await _readPersistedAttachmentArtifact(
+      path: plan.attachmentPath,
+      writeBranch: writeBranch,
+      expectedSizeBytes: bytes.length,
+    );
+    _snapshotArtifactRevisions[plan.attachmentPath] =
+        attachmentWriteResult.revision;
     final updatedAttachment = IssueAttachment(
-      id: attachmentPath,
+      id: plan.attachmentPath,
       name: normalizedName,
-      mediaType: _mediaTypeForPath(attachmentPath),
+      mediaType: _mediaTypeForPath(plan.attachmentPath),
       sizeBytes: persistedAttachmentArtifact.bytes.length,
       author: author,
       createdAt: timestamp,
-      storagePath: attachmentPath,
+      storagePath: plan.attachmentPath,
       revisionOrOid: _attachmentRevisionOrOid(
         attachment: persistedAttachmentArtifact,
-        isLfsTracked: lfsTracked,
+        isLfsTracked: plan.lfsTracked,
       ),
       storageBackend: AttachmentStorageMode.repositoryPath,
-      repositoryPath: attachmentPath,
+      repositoryPath: plan.attachmentPath,
     );
-    final updatedAttachments = [
-      for (final candidate in currentIssue.attachments)
-        if (candidate.storagePath == attachmentPath)
-          updatedAttachment
-        else
-          candidate,
-      if (!currentIssue.attachments.any(
-        (candidate) => candidate.storagePath == attachmentPath,
-      ))
-        updatedAttachment,
-    ]..sort(_sortAttachmentsNewestFirst);
+    final updatedAttachments = _attachmentsWithReplacement(
+      currentIssue.attachments,
+      plan.attachmentPath,
+      updatedAttachment,
+    );
     final metadataWriteResult = await _provider.writeTextFile(
       RepositoryWriteRequest(
-        path: attachmentMetadataPath,
+        path: plan.attachmentMetadataPath,
         content: '${jsonEncode(_attachmentMetadataJson(updatedAttachments))}\n',
         message: 'Update attachment metadata for ${currentIssue.key}',
         branch: writeBranch,
-        expectedRevision: metadataRevision,
+        expectedRevision: plan.metadataRevision,
       ),
     );
-    _snapshotArtifactRevisions[attachmentMetadataPath] =
+    _snapshotArtifactRevisions[plan.attachmentMetadataPath] =
         metadataWriteResult.revision;
     _snapshotBlobPaths = {
       ..._snapshotBlobPaths,
-      attachmentPath,
-      attachmentMetadataPath,
+      plan.attachmentPath,
+      plan.attachmentMetadataPath,
     };
     final updatedIssue = currentIssue.copyWith(
       hasAttachmentsLoaded: true,
@@ -716,6 +944,27 @@ mixin _TrackStateRepositoryMutations {
     _replaceCachedIssue(updatedIssue);
     _repository.markHostedTreeStale();
     return updatedIssue;
+  }
+
+  Future<RepositoryAttachment> _readPersistedAttachmentArtifact({
+    required String path,
+    required String writeBranch,
+    required int expectedSizeBytes,
+  }) async {
+    const maxReadAttempts = 5;
+    for (var readAttempt = 0; ; readAttempt++) {
+      final artifact = await _provider.readAttachment(path, ref: writeBranch);
+      if (artifact.bytes.length == expectedSizeBytes) {
+        return artifact;
+      }
+      if (readAttempt >= maxReadAttempts - 1) {
+        throw TrackStateRepositoryException(
+          'Stored attachment size ${artifact.bytes.length} bytes '
+          'does not match uploaded size $expectedSizeBytes bytes for $path.',
+        );
+      }
+      await Future.delayed(const Duration(milliseconds: 400));
+    }
   }
 
   Future<Uint8List> downloadAttachment(IssueAttachment attachment) async {
@@ -1120,4 +1369,28 @@ mixin _TrackStateRepositoryMutations {
       _releaseDeleteMutationLock();
     }
   }
+}
+
+class _AttachmentUploadPlan {
+  const _AttachmentUploadPlan({
+    required this.attachmentPath,
+    required this.attachmentMetadataPath,
+    required this.existingAttachment,
+    required this.existingRevision,
+    required this.metadataRevision,
+    required this.lfsTracked,
+    required this.replacesRepositoryPathAttachment,
+    required this.prefersReleaseStorage,
+    required this.githubReleases,
+  });
+
+  final String attachmentPath;
+  final String attachmentMetadataPath;
+  final IssueAttachment? existingAttachment;
+  final String? existingRevision;
+  final String? metadataRevision;
+  final bool lfsTracked;
+  final bool replacesRepositoryPathAttachment;
+  final bool prefersReleaseStorage;
+  final GitHubReleasesAttachmentStorageSettings? githubReleases;
 }

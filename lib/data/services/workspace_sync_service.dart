@@ -270,23 +270,21 @@ class WorkspaceSyncService {
       // An unrecognised path must not trigger a global snapshot reload.
       return false;
     }
-    for (final change in pathChanges) {
-      switch (change.domain) {
-        case WorkspaceSyncDomain.projectMeta:
-          break;
-        case WorkspaceSyncDomain.issueSummaries:
-        case WorkspaceSyncDomain.issueDetails:
-        case WorkspaceSyncDomain.repositoryIndex:
-          return true;
-        case WorkspaceSyncDomain.comments:
-        case WorkspaceSyncDomain.attachments:
-          if (change.isGlobal) {
-            return true;
-          }
-          break;
-      }
+    return pathChanges.any(_changeRequiresSnapshotReload);
+  }
+
+  static bool _changeRequiresSnapshotReload(WorkspaceSyncDomainChange change) {
+    switch (change.domain) {
+      case WorkspaceSyncDomain.issueSummaries:
+      case WorkspaceSyncDomain.issueDetails:
+      case WorkspaceSyncDomain.repositoryIndex:
+        return true;
+      case WorkspaceSyncDomain.comments:
+      case WorkspaceSyncDomain.attachments:
+        return change.isGlobal;
+      case WorkspaceSyncDomain.projectMeta:
+        return false;
     }
-    return false;
   }
 
   DateTime _computeNextRetryAt() {
@@ -410,75 +408,76 @@ Iterable<WorkspaceSyncDomainChange> _domainsFromChangedPaths(
 ) {
   final changes = <WorkspaceSyncDomainChange>[];
   for (final path in paths) {
-    final issueKeys = _issueKeysFromPath(path);
-    if (_isProjectMetaPath(path)) {
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.projectMeta,
-          paths: {path},
-          isGlobal: true,
-        ),
-      );
-    }
-    if (_isRepositoryIndexPath(path)) {
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.repositoryIndex,
-          paths: {path},
-          isGlobal: true,
-        ),
-      );
-    }
-    if (path.endsWith('/main.md')) {
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.issueSummaries,
-          issueKeys: issueKeys,
-          paths: {path},
-          isGlobal: issueKeys.isEmpty,
-        ),
-      );
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.issueDetails,
-          issueKeys: issueKeys,
-          paths: {path},
-          isGlobal: issueKeys.isEmpty,
-        ),
-      );
-    } else if (path.endsWith('/acceptance_criteria.md') ||
-        path == 'links.json' ||
-        path.endsWith('/links.json')) {
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.issueDetails,
-          issueKeys: issueKeys,
-          paths: {path},
-          isGlobal: issueKeys.isEmpty,
-        ),
-      );
-    } else if (path.contains('/comments/')) {
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.comments,
-          issueKeys: issueKeys,
-          paths: {path},
-          isGlobal: issueKeys.isEmpty,
-        ),
-      );
-    } else if (path.contains('/attachments/') ||
-        path.contains('/.trackstate/upload-inbox/')) {
-      changes.add(
-        WorkspaceSyncDomainChange(
-          domain: WorkspaceSyncDomain.attachments,
-          issueKeys: issueKeys,
-          paths: {path},
-          isGlobal: issueKeys.isEmpty,
-        ),
-      );
-    }
+    changes.addAll(_metaDomainChanges(path));
+    changes.addAll(_issueDomainChanges(path));
   }
   return changes;
+}
+
+List<WorkspaceSyncDomainChange> _metaDomainChanges(String path) {
+  final changes = <WorkspaceSyncDomainChange>[];
+  if (_isProjectMetaPath(path)) {
+    changes.add(
+      WorkspaceSyncDomainChange(
+        domain: WorkspaceSyncDomain.projectMeta,
+        paths: {path},
+        isGlobal: true,
+      ),
+    );
+  }
+  if (_isRepositoryIndexPath(path)) {
+    changes.add(
+      WorkspaceSyncDomainChange(
+        domain: WorkspaceSyncDomain.repositoryIndex,
+        paths: {path},
+        isGlobal: true,
+      ),
+    );
+  }
+  return changes;
+}
+
+List<WorkspaceSyncDomainChange> _issueDomainChanges(String path) {
+  final issueKeys = _issueKeysFromPath(path);
+  if (path.endsWith('/main.md')) {
+    return [
+      _issueDomainChange(WorkspaceSyncDomain.issueSummaries, path, issueKeys),
+      _issueDomainChange(WorkspaceSyncDomain.issueDetails, path, issueKeys),
+    ];
+  }
+  final domain = _issueDomainForPath(path);
+  return domain == null
+      ? const []
+      : [_issueDomainChange(domain, path, issueKeys)];
+}
+
+WorkspaceSyncDomain? _issueDomainForPath(String path) {
+  if (path.endsWith('/acceptance_criteria.md') ||
+      path == 'links.json' ||
+      path.endsWith('/links.json')) {
+    return WorkspaceSyncDomain.issueDetails;
+  }
+  if (path.contains('/comments/')) {
+    return WorkspaceSyncDomain.comments;
+  }
+  if (path.contains('/attachments/') ||
+      path.contains('/.trackstate/upload-inbox/')) {
+    return WorkspaceSyncDomain.attachments;
+  }
+  return null;
+}
+
+WorkspaceSyncDomainChange _issueDomainChange(
+  WorkspaceSyncDomain domain,
+  String path,
+  Set<String> issueKeys,
+) {
+  return WorkspaceSyncDomainChange(
+    domain: domain,
+    issueKeys: issueKeys,
+    paths: {path},
+    isGlobal: issueKeys.isEmpty,
+  );
 }
 
 Iterable<WorkspaceSyncDomainChange> _domainsFromSnapshotDiff({
@@ -503,17 +502,23 @@ Iterable<WorkspaceSyncDomainChange> _domainsFromSnapshotDiff({
       ),
     );
   }
+  changes.addAll(_issueKeyChanges(previous: previous, next: next));
+  return changes;
+}
 
+Iterable<WorkspaceSyncDomainChange> _issueKeyChanges({
+  required TrackerSnapshot previous,
+  required TrackerSnapshot next,
+}) {
   final previousByKey = {for (final issue in previous.issues) issue.key: issue};
   final nextByKey = {for (final issue in next.issues) issue.key: issue};
-  final allKeys = {...previousByKey.keys, ...nextByKey.keys};
   final summaryKeys = <String>{};
   final detailKeys = <String>{};
   final commentKeys = <String>{};
   final attachmentKeys = <String>{};
   final indexKeys = <String>{};
 
-  for (final key in allKeys) {
+  for (final key in {...previousByKey.keys, ...nextByKey.keys}) {
     final before = previousByKey[key];
     final after = nextByKey[key];
     if (before == null || after == null) {
@@ -521,67 +526,63 @@ Iterable<WorkspaceSyncDomainChange> _domainsFromSnapshotDiff({
       indexKeys.add(key);
       continue;
     }
-    if (_issueSummarySignature(before) != _issueSummarySignature(after)) {
-      summaryKeys.add(key);
-    }
-    if (_issueDetailSignature(before) != _issueDetailSignature(after)) {
-      detailKeys.add(key);
-    }
-    if (_issueCommentsSignature(before) != _issueCommentsSignature(after)) {
-      commentKeys.add(key);
-    }
-    if (_issueAttachmentsSignature(before) !=
-        _issueAttachmentsSignature(after)) {
-      attachmentKeys.add(key);
-    }
-    if (_issueIndexSignature(before) != _issueIndexSignature(after)) {
-      indexKeys.add(key);
-      summaryKeys.add(key);
-      detailKeys.add(key);
-    }
+    _recordIssueSignatureChanges(
+      key: key,
+      before: before,
+      after: after,
+      summaryKeys: summaryKeys,
+      detailKeys: detailKeys,
+      commentKeys: commentKeys,
+      attachmentKeys: attachmentKeys,
+      indexKeys: indexKeys,
+    );
   }
 
-  if (summaryKeys.isNotEmpty) {
-    changes.add(
-      WorkspaceSyncDomainChange(
-        domain: WorkspaceSyncDomain.issueSummaries,
-        issueKeys: summaryKeys,
-      ),
-    );
+  final keySetsByDomain = <WorkspaceSyncDomain, Set<String>>{
+    WorkspaceSyncDomain.issueSummaries: summaryKeys,
+    WorkspaceSyncDomain.issueDetails: detailKeys,
+    WorkspaceSyncDomain.comments: commentKeys,
+    WorkspaceSyncDomain.attachments: attachmentKeys,
+    WorkspaceSyncDomain.repositoryIndex: indexKeys,
+  };
+  return [
+    for (final entry in keySetsByDomain.entries)
+      if (entry.value.isNotEmpty)
+        WorkspaceSyncDomainChange(
+          domain: entry.key,
+          issueKeys: entry.value,
+        ),
+  ];
+}
+
+void _recordIssueSignatureChanges({
+  required String key,
+  required TrackStateIssue before,
+  required TrackStateIssue after,
+  required Set<String> summaryKeys,
+  required Set<String> detailKeys,
+  required Set<String> commentKeys,
+  required Set<String> attachmentKeys,
+  required Set<String> indexKeys,
+}) {
+  if (_issueSummarySignature(before) != _issueSummarySignature(after)) {
+    summaryKeys.add(key);
   }
-  if (detailKeys.isNotEmpty) {
-    changes.add(
-      WorkspaceSyncDomainChange(
-        domain: WorkspaceSyncDomain.issueDetails,
-        issueKeys: detailKeys,
-      ),
-    );
+  if (_issueDetailSignature(before) != _issueDetailSignature(after)) {
+    detailKeys.add(key);
   }
-  if (commentKeys.isNotEmpty) {
-    changes.add(
-      WorkspaceSyncDomainChange(
-        domain: WorkspaceSyncDomain.comments,
-        issueKeys: commentKeys,
-      ),
-    );
+  if (_issueCommentsSignature(before) != _issueCommentsSignature(after)) {
+    commentKeys.add(key);
   }
-  if (attachmentKeys.isNotEmpty) {
-    changes.add(
-      WorkspaceSyncDomainChange(
-        domain: WorkspaceSyncDomain.attachments,
-        issueKeys: attachmentKeys,
-      ),
-    );
+  if (_issueAttachmentsSignature(before) !=
+      _issueAttachmentsSignature(after)) {
+    attachmentKeys.add(key);
   }
-  if (indexKeys.isNotEmpty) {
-    changes.add(
-      WorkspaceSyncDomainChange(
-        domain: WorkspaceSyncDomain.repositoryIndex,
-        issueKeys: indexKeys,
-      ),
-    );
+  if (_issueIndexSignature(before) != _issueIndexSignature(after)) {
+    indexKeys.add(key);
+    summaryKeys.add(key);
+    detailKeys.add(key);
   }
-  return changes;
 }
 
 String _projectSignature(ProjectConfig project) {

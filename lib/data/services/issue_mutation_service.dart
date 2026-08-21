@@ -39,206 +39,17 @@ class IssueMutationService {
     }
 
     try {
-      final provider = providerRepository.providerAdapter;
-      final permission = await provider.getPermission();
-      if (!permission.canWrite) {
-        return _failure(
-          operation: operation,
-          issueKey: '',
-          category: IssueMutationErrorCategory.permission,
-          message: 'Connect a repository session with write access first.',
-        );
-      }
-
-      const maxAttempts = 8;
-      for (var attempt = 0; attempt < maxAttempts; attempt++) {
-        try {
-          await provider.ensureCleanWorktree();
-          final snapshot = await providerRepository.loadSnapshot();
-
-          final key = _nextIssueKey(snapshot);
-          final projectRoot = snapshot.project.key;
-          final writeBranch = await provider.resolveWriteBranch();
-          final blobPaths = await _blobPaths(provider, writeBranch);
-          final issueTypeDefinition =
-              _resolveConfigEntry(
-                issueTypeId ?? fields['issueType']?.toString(),
-                snapshot.project.issueTypeDefinitions,
-              ) ??
-              _resolveConfigEntry(
-                'story',
-                snapshot.project.issueTypeDefinitions,
-              ) ??
-              snapshot.project.issueTypeDefinitions.firstOrNull;
-          final priorityDefinition =
-              _resolveConfigEntry(
-                priorityId ?? fields['priority']?.toString(),
-                snapshot.project.priorityDefinitions,
-              ) ??
-              _resolveConfigEntry(
-                'medium',
-                snapshot.project.priorityDefinitions,
-              ) ??
-              snapshot.project.priorityDefinitions.firstOrNull;
-          final statusDefinition =
-              _defaultStatusDefinition(snapshot.project) ??
-              snapshot.project.statusDefinitions.firstOrNull;
-          if (issueTypeDefinition == null ||
-              priorityDefinition == null ||
-              statusDefinition == null) {
-            return _failure(
-              operation: operation,
-              issueKey: key,
-              category: IssueMutationErrorCategory.validation,
-              message:
-                  'Project configuration is missing required issue defaults.',
-            );
-          }
-
-          final hierarchy = _resolveHierarchyForCreate(
-            snapshot: snapshot,
-            parentKey: parentKey,
-            epicKey: epicKey,
-            isEpicIssue: issueTypeDefinition.id == 'epic',
-          );
-          if (hierarchy.failure != null) {
-            return _failure(
-              operation: operation,
-              issueKey: key,
-              category: hierarchy.failure!.category,
-              message: hierarchy.failure!.message,
-              details: hierarchy.failure!.details,
-            );
-          }
-          if (_canonicalConfigId(issueTypeDefinition.id) == 'subtask' &&
-              hierarchy.parentKey == null) {
-            return _failure(
-              operation: operation,
-              issueKey: key,
-              category: IssueMutationErrorCategory.validation,
-              message: 'Sub-task issues require a parent issue.',
-            );
-          }
-
-          final issueRoot = hierarchy.issueRoot(projectRoot, key);
-          final issuePath = '$issueRoot/main.md';
-          if (blobPaths.contains(issuePath)) {
-            return _failure(
-              operation: operation,
-              issueKey: key,
-              category: IssueMutationErrorCategory.conflict,
-              message: 'Issue path $issuePath already exists.',
-            );
-          }
-
-          final timestamp = DateTime.now().toUtc().toIso8601String();
-          final author =
-              _normalizeNullableString(
-                reporter ?? providerRepository.session?.resolvedUserIdentity,
-              ) ??
-              'unassigned';
-          final normalizedAssignee =
-              _normalizeNullableString(assignee) ?? author;
-          final coreFields = _CreateIssueFields(
-            issueTypeId: issueTypeDefinition.id,
-            statusId: statusDefinition.id,
-            priorityId: priorityDefinition.id,
-            assignee: normalizedAssignee,
-            reporter: author,
-            parentKey: hierarchy.parentKey,
-            epicKey: hierarchy.epicKey,
-          );
-          final createPayload = _CreateIssuePayload(
-            summary: normalizedSummary,
-            description: description.trim(),
-            timestamp: timestamp,
-            fields: fields,
-            core: coreFields,
-          );
-
-          final markdown = _buildIssueMarkdown(
-            key: key,
-            projectKey: snapshot.project.key,
-            payload: createPayload,
-          );
-          final updatedIssues = <_IssueIndexState>[
-            for (final issue in snapshot.issues)
-              _IssueIndexState.fromIssue(issue),
-            _IssueIndexState(
-              key: key,
-              storagePath: issuePath,
-              parentKey: hierarchy.parentKey,
-              epicKey: hierarchy.epicKey,
-              isArchived: false,
-              summary: normalizedSummary,
-              issueTypeId: issueTypeDefinition.id,
-              statusId: statusDefinition.id,
-              priorityId: priorityDefinition.id,
-              assignee: normalizedAssignee,
-              labels: _stringListValue(fields['labels']),
-              updatedLabel: timestamp,
-              links: const [],
-            ),
-          ];
-          final indexPath = '$projectRoot/.trackstate/index/issues.json';
-          final changes = <RepositoryFileChange>[
-            RepositoryTextFileChange(path: issuePath, content: markdown),
-            RepositoryTextFileChange(
-              path: indexPath,
-              content: '${jsonEncode(_repositoryIndexJson(updatedIssues))}\n',
-              expectedRevision: await _existingTextRevision(
-                provider,
-                path: indexPath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          ];
-
-          final acceptanceCriteria = _normalizeAcceptanceCriteriaContent(
-            fields['acceptanceCriteria'],
-          );
-          final acceptancePath = '$issueRoot/acceptance_criteria.md';
-          if (acceptanceCriteria != null) {
-            changes.add(
-              RepositoryTextFileChange(
-                path: acceptancePath,
-                content: acceptanceCriteria,
-              ),
-            );
-          }
-
-          final commitResult = await _applyChanges(
-            provider: provider,
-            branch: writeBranch,
-            message: 'Create $key',
-            changes: changes,
-          );
-          providerRepository.markHostedTreeStale();
-          final refreshed = await providerRepository.loadSnapshot();
-          final createdIssue = refreshed.issues.firstWhere(
-            (candidate) => candidate.key == key,
-          );
-          return IssueMutationResult.success(
-            operation: operation,
-            issueKey: key,
-            value: createdIssue,
-            revision: commitResult.revision,
-          );
-        } catch (error) {
-          if (!_isRetriableCreateIndexConflict(error) ||
-              attempt == maxAttempts - 1) {
-            rethrow;
-          }
-        }
-      }
-
-      return _failure(
-        operation: operation,
-        issueKey: '',
-        category: IssueMutationErrorCategory.conflict,
-        message:
-            'Could not create an issue because the repository index kept changing.',
+      return await _performCreateIssue(
+        providerRepository,
+        summary: normalizedSummary,
+        description: description,
+        issueTypeId: issueTypeId,
+        priorityId: priorityId,
+        assignee: assignee,
+        reporter: reporter,
+        parentKey: parentKey,
+        epicKey: epicKey,
+        fields: fields,
       );
     } catch (error) {
       return _mapError<TrackStateIssue>(
@@ -247,6 +58,311 @@ class IssueMutationService {
         error: error,
       );
     }
+  }
+
+  Future<IssueMutationResult<TrackStateIssue>> _performCreateIssue(
+    ProviderBackedTrackStateRepository providerRepository, {
+    required String summary,
+    required String description,
+    String? issueTypeId,
+    String? priorityId,
+    String? assignee,
+    String? reporter,
+    String? parentKey,
+    String? epicKey,
+    required Map<String, Object?> fields,
+  }) async {
+    const operation = 'create';
+    final provider = providerRepository.providerAdapter;
+    final permission = await provider.getPermission();
+    if (!permission.canWrite) {
+      return _failure(
+        operation: operation,
+        issueKey: '',
+        category: IssueMutationErrorCategory.permission,
+        message: 'Connect a repository session with write access first.',
+      );
+    }
+
+    const maxAttempts = 8;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        return await _attemptCreateIssue(
+          providerRepository,
+          summary: summary,
+          description: description,
+          issueTypeId: issueTypeId,
+          priorityId: priorityId,
+          assignee: assignee,
+          reporter: reporter,
+          parentKey: parentKey,
+          epicKey: epicKey,
+          fields: fields,
+        );
+      } catch (error) {
+        if (!_isRetriableCreateIndexConflict(error) ||
+            attempt == maxAttempts - 1) {
+          rethrow;
+        }
+      }
+    }
+
+    return _failure(
+      operation: operation,
+      issueKey: '',
+      category: IssueMutationErrorCategory.conflict,
+      message:
+          'Could not create an issue because the repository index kept changing.',
+    );
+  }
+
+  Future<IssueMutationResult<TrackStateIssue>> _attemptCreateIssue(
+    ProviderBackedTrackStateRepository providerRepository, {
+    required String summary,
+    required String description,
+    String? issueTypeId,
+    String? priorityId,
+    String? assignee,
+    String? reporter,
+    String? parentKey,
+    String? epicKey,
+    required Map<String, Object?> fields,
+  }) async {
+    const operation = 'create';
+    final provider = providerRepository.providerAdapter;
+    await provider.ensureCleanWorktree();
+    final snapshot = await providerRepository.loadSnapshot();
+
+    final key = _nextIssueKey(snapshot);
+    final projectRoot = snapshot.project.key;
+    final writeBranch = await provider.resolveWriteBranch();
+    final blobPaths = await _blobPaths(provider, writeBranch);
+    final definitions = _resolveCreateDefinitions(
+      project: snapshot.project,
+      issueTypeId: issueTypeId,
+      priorityId: priorityId,
+      fields: fields,
+    );
+    if (definitions.failure != null) {
+      return _failure(
+        operation: operation,
+        issueKey: key,
+        category: definitions.failure!.category,
+        message: definitions.failure!.message,
+      );
+    }
+    final issueTypeDefinition = definitions.issueType!;
+    final priorityDefinition = definitions.priority!;
+    final statusDefinition = definitions.status!;
+
+    final hierarchy = _resolveHierarchyForCreate(
+      snapshot: snapshot,
+      parentKey: parentKey,
+      epicKey: epicKey,
+      isEpicIssue: issueTypeDefinition.id == 'epic',
+    );
+    if (hierarchy.failure != null) {
+      return _failure(
+        operation: operation,
+        issueKey: key,
+        category: hierarchy.failure!.category,
+        message: hierarchy.failure!.message,
+        details: hierarchy.failure!.details,
+      );
+    }
+    if (_canonicalConfigId(issueTypeDefinition.id) == 'subtask' &&
+        hierarchy.parentKey == null) {
+      return _failure(
+        operation: operation,
+        issueKey: key,
+        category: IssueMutationErrorCategory.validation,
+        message: 'Sub-task issues require a parent issue.',
+      );
+    }
+
+    final issueRoot = hierarchy.issueRoot(projectRoot, key);
+    final issuePath = '$issueRoot/main.md';
+    if (blobPaths.contains(issuePath)) {
+      return _failure(
+        operation: operation,
+        issueKey: key,
+        category: IssueMutationErrorCategory.conflict,
+        message: 'Issue path $issuePath already exists.',
+      );
+    }
+
+    final timestamp = DateTime.now().toUtc().toIso8601String();
+    final author = _resolveCreateReporter(reporter, providerRepository.session);
+    final normalizedAssignee = _normalizeNullableString(assignee) ?? author;
+    final coreFields = _CreateIssueFields(
+      issueTypeId: issueTypeDefinition.id,
+      statusId: statusDefinition.id,
+      priorityId: priorityDefinition.id,
+      assignee: normalizedAssignee,
+      reporter: author,
+      parentKey: hierarchy.parentKey,
+      epicKey: hierarchy.epicKey,
+    );
+    final createPayload = _CreateIssuePayload(
+      summary: summary,
+      description: description.trim(),
+      timestamp: timestamp,
+      fields: fields,
+      core: coreFields,
+    );
+
+    final markdown = _buildIssueMarkdown(
+      key: key,
+      projectKey: snapshot.project.key,
+      payload: createPayload,
+    );
+    final updatedIssues = <_IssueIndexState>[
+      for (final issue in snapshot.issues)
+        _IssueIndexState.fromIssue(issue),
+      _IssueIndexState(
+        key: key,
+        storagePath: issuePath,
+        parentKey: hierarchy.parentKey,
+        epicKey: hierarchy.epicKey,
+        isArchived: false,
+        summary: summary,
+        issueTypeId: issueTypeDefinition.id,
+        statusId: statusDefinition.id,
+        priorityId: priorityDefinition.id,
+        assignee: normalizedAssignee,
+        labels: _stringListValue(fields['labels']),
+        updatedLabel: timestamp,
+        links: const [],
+      ),
+    ];
+    final acceptanceCriteria = _normalizeAcceptanceCriteriaContent(
+      fields['acceptanceCriteria'],
+    );
+    final changes = await _createIssueChanges(
+      provider: provider,
+      writeBranch: writeBranch,
+      blobPaths: blobPaths,
+      issuePath: issuePath,
+      indexPath: '$projectRoot/.trackstate/index/issues.json',
+      markdown: markdown,
+      updatedIssues: updatedIssues,
+      acceptanceCriteria: acceptanceCriteria,
+      issueRoot: issueRoot,
+    );
+
+    final commitResult = await _applyChanges(
+      provider: provider,
+      branch: writeBranch,
+      message: 'Create $key',
+      changes: changes,
+    );
+    providerRepository.markHostedTreeStale();
+    final refreshed = await providerRepository.loadSnapshot();
+    final createdIssue = refreshed.issues.firstWhere(
+      (candidate) => candidate.key == key,
+    );
+    return IssueMutationResult.success(
+      operation: operation,
+      issueKey: key,
+      value: createdIssue,
+      revision: commitResult.revision,
+    );
+  }
+
+  String _resolveCreateReporter(String? reporter, ProviderSession? session) =>
+      _normalizeNullableString(
+        reporter ?? session?.resolvedUserIdentity,
+      ) ??
+      'unassigned';
+
+  _CreateIssueDefinitions _resolveCreateDefinitions({
+    required ProjectConfig project,
+    required String? issueTypeId,
+    required String? priorityId,
+    required Map<String, Object?> fields,
+  }) {
+    final issueTypeDefinition = _resolveIssueTypeDefinition(
+      project,
+      issueTypeId,
+      fields,
+    );
+    final priorityDefinition = _resolvePriorityDefinition(
+      project,
+      priorityId,
+      fields,
+    );
+    final statusDefinition =
+        _defaultStatusDefinition(project) ??
+        project.statusDefinitions.firstOrNull;
+    if (issueTypeDefinition == null ||
+        priorityDefinition == null ||
+        statusDefinition == null) {
+      return _CreateIssueDefinitions.missingDefaults();
+    }
+    return _CreateIssueDefinitions(
+      issueType: issueTypeDefinition,
+      priority: priorityDefinition,
+      status: statusDefinition,
+    );
+  }
+
+  TrackStateConfigEntry? _resolveIssueTypeDefinition(
+    ProjectConfig project,
+    String? issueTypeId,
+    Map<String, Object?> fields,
+  ) =>
+      _resolveConfigEntry(
+        issueTypeId ?? fields['issueType']?.toString(),
+        project.issueTypeDefinitions,
+      ) ??
+      _resolveConfigEntry('story', project.issueTypeDefinitions) ??
+      project.issueTypeDefinitions.firstOrNull;
+
+  TrackStateConfigEntry? _resolvePriorityDefinition(
+    ProjectConfig project,
+    String? priorityId,
+    Map<String, Object?> fields,
+  ) =>
+      _resolveConfigEntry(
+        priorityId ?? fields['priority']?.toString(),
+        project.priorityDefinitions,
+      ) ??
+      _resolveConfigEntry('medium', project.priorityDefinitions) ??
+      project.priorityDefinitions.firstOrNull;
+
+  Future<List<RepositoryFileChange>> _createIssueChanges({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required String issuePath,
+    required String indexPath,
+    required String markdown,
+    required List<_IssueIndexState> updatedIssues,
+    required String? acceptanceCriteria,
+    required String issueRoot,
+  }) async {
+    final changes = <RepositoryFileChange>[
+      RepositoryTextFileChange(path: issuePath, content: markdown),
+      RepositoryTextFileChange(
+        path: indexPath,
+        content: '${jsonEncode(_repositoryIndexJson(updatedIssues))}\n',
+        expectedRevision: await _existingTextRevision(
+          provider,
+          path: indexPath,
+          ref: writeBranch,
+          blobPaths: blobPaths,
+        ),
+      ),
+    ];
+    if (acceptanceCriteria != null) {
+      changes.add(
+        RepositoryTextFileChange(
+          path: '$issueRoot/acceptance_criteria.md',
+          content: acceptanceCriteria,
+        ),
+      );
+    }
+    return changes;
   }
 
   Future<IssueMutationResult<TrackStateIssue>> updateFields({
@@ -262,15 +378,7 @@ class IssueMutationService {
         message: 'Provide at least one field to update.',
       );
     }
-    final prohibitedFields = [
-      for (final key in fields.keys)
-        if (key == 'status' ||
-            key == 'issueType' ||
-            key == 'parent' ||
-            key == 'epic' ||
-            key == 'archived')
-          key,
-    ];
+    final prohibitedFields = _prohibitedUpdateFields(fields);
     if (prohibitedFields.isNotEmpty) {
       return _failure(
         operation: operation,
@@ -314,163 +422,40 @@ class IssueMutationService {
         ..._mapValue(frontmatter['customFields']),
         ..._extractCustomFields(frontmatter),
       };
-      var body = document.body;
-
-      for (final entry in fields.entries) {
-        if (entry.key == 'summary') {
-          final summary = _normalizeNullableString(entry.value);
-          if (summary == null || summary.isEmpty) {
-            return _failure(
-              operation: operation,
-              issueKey: issueKey,
-              category: IssueMutationErrorCategory.validation,
-              message: 'Summary cannot be empty.',
-            );
-          }
-          frontmatter['summary'] = summary;
-          body = _upsertSection(body, 'Summary', summary);
-          continue;
-        }
-        if (entry.key == 'description') {
-          final description = _normalizeNullableString(entry.value) ?? '';
-          body = _upsertSection(body, 'Description', description);
-          continue;
-        }
-        if (entry.key == 'priority') {
-          final priorityDefinition = _resolveConfigEntry(
-            entry.value?.toString(),
-            snapshot.project.priorityDefinitions,
-          );
-          if (priorityDefinition == null) {
-            return _failure(
-              operation: operation,
-              issueKey: issueKey,
-              category: IssueMutationErrorCategory.validation,
-              message: 'Unknown priority ${entry.value}.',
-            );
-          }
-          frontmatter['priority'] = priorityDefinition.id;
-          continue;
-        }
-        if (entry.key == 'assignee') {
-          frontmatter['assignee'] = _normalizeNullableString(entry.value);
-          continue;
-        }
-        if (entry.key == 'reporter') {
-          frontmatter['reporter'] = _normalizeNullableString(entry.value);
-          continue;
-        }
-        if (entry.key == 'labels') {
-          frontmatter['labels'] = _stringListValue(entry.value);
-          continue;
-        }
-        if (entry.key == 'components') {
-          frontmatter['components'] = _stringListValue(entry.value);
-          continue;
-        }
-        if (entry.key == 'fixVersions') {
-          frontmatter['fixVersions'] = _stringListValue(entry.value);
-          continue;
-        }
-        if (entry.key == 'watchers') {
-          frontmatter['watchers'] = _stringListValue(entry.value);
-          continue;
-        }
-        if (entry.key == 'resolution') {
-          final resolutionDefinition = _resolveResolutionForUpdate(
-            snapshot.project,
-            issue,
-            entry.value,
-          );
-          if (resolutionDefinition.failure != null) {
-            return _failure(
-              operation: operation,
-              issueKey: issueKey,
-              category: resolutionDefinition.failure!.category,
-              message: resolutionDefinition.failure!.message,
-            );
-          }
-          frontmatter['resolution'] = resolutionDefinition.value;
-          continue;
-        }
-        if (entry.key == 'acceptanceCriteria') {
-          continue;
-        }
-        if (entry.value == null) {
-          customFields.remove(entry.key);
-        } else {
-          customFields[entry.key] = _normalizeStructuredValue(entry.value);
-        }
+      final outcome = _applyFieldEntries(
+        fields: fields,
+        frontmatter: frontmatter,
+        customFields: customFields,
+        body: document.body,
+        snapshot: snapshot,
+        issue: issue,
+      );
+      if (outcome.failure != null) {
+        return _failure(
+          operation: operation,
+          issueKey: issueKey,
+          category: outcome.failure!.category,
+          message: outcome.failure!.message,
+        );
       }
-
       frontmatter['customFields'] = customFields.isEmpty ? null : customFields;
       frontmatter['updated'] = DateTime.now().toUtc().toIso8601String();
       final markdown = _writeIssueMarkdown(
         frontmatter: frontmatter,
-        body: body,
+        body: outcome.body,
       );
-      final changes = <RepositoryFileChange>[
-        RepositoryTextFileChange(
-          path: issue.storagePath,
-          content: markdown,
-          expectedRevision: file.revision,
-        ),
-      ];
-      final updatedIndexState = _issueIndexStateFromFrontmatter(
+      final changes = await _updateFieldChanges(
+        provider: provider,
+        writeBranch: writeBranch,
+        blobPaths: blobPaths,
+        snapshot: snapshot,
         issue: issue,
+        markdown: markdown,
+        fileRevision: file.revision,
         frontmatter: frontmatter,
-        body: body,
-        project: snapshot.project,
+        body: outcome.body,
+        fields: fields,
       );
-      final indexPath = '${snapshot.project.key}/.trackstate/index/issues.json';
-      changes.add(
-        RepositoryTextFileChange(
-          path: indexPath,
-          content:
-              '${jsonEncode(_repositoryIndexJson([for (final candidate in snapshot.issues)
-                if (candidate.key == issue.key) updatedIndexState else _IssueIndexState.fromIssue(candidate)]))}\n',
-          expectedRevision: await _existingTextRevision(
-            provider,
-            path: indexPath,
-            ref: writeBranch,
-            blobPaths: blobPaths,
-          ),
-        ),
-      );
-      final acceptancePath =
-          '${_issueRoot(issue.storagePath)}/acceptance_criteria.md';
-      if (fields.containsKey('acceptanceCriteria')) {
-        final acceptanceCriteria = _normalizeAcceptanceCriteriaContent(
-          fields['acceptanceCriteria'],
-        );
-        if (acceptanceCriteria == null) {
-          changes.add(
-            RepositoryDeleteFileChange(
-              path: acceptancePath,
-              expectedRevision: await _existingTextRevision(
-                provider,
-                path: acceptancePath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          );
-        } else {
-          changes.add(
-            RepositoryTextFileChange(
-              path: acceptancePath,
-              content: acceptanceCriteria,
-              expectedRevision: await _existingTextRevision(
-                provider,
-                path: acceptancePath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          );
-        }
-      }
-
       final commitResult = await _applyChanges(
         provider: provider,
         branch: writeBranch,
@@ -495,6 +480,241 @@ class IssueMutationService {
         error: error,
       );
     }
+  }
+
+  List<String> _prohibitedUpdateFields(Map<String, Object?> fields) => [
+    for (final key in fields.keys)
+      if (_prohibitedUpdateFieldKeys.contains(key)) key,
+  ];
+
+  ({String body, IssueMutationFailure? failure}) _applyFieldEntries({
+    required Map<String, Object?> fields,
+    required Map<String, Object?> frontmatter,
+    required Map<String, Object?> customFields,
+    required String body,
+    required TrackerSnapshot snapshot,
+    required TrackStateIssue issue,
+  }) {
+    for (final entry in fields.entries) {
+      if (entry.key == 'acceptanceCriteria') {
+        continue;
+      }
+      if (_applySimpleUpdateField(entry.key, entry.value, frontmatter)) {
+        continue;
+      }
+      if (_validatedUpdateFieldKeys.contains(entry.key)) {
+        final failure = _validatedUpdateFieldFailure(
+          entry: entry,
+          frontmatter: frontmatter,
+          snapshot: snapshot,
+          issue: issue,
+        );
+        if (failure != null) {
+          return (body: body, failure: failure);
+        }
+        body = _updatedBodyAfterField(entry, body);
+        continue;
+      }
+      if (entry.value == null) {
+        customFields.remove(entry.key);
+      } else {
+        customFields[entry.key] = _normalizeStructuredValue(entry.value);
+      }
+    }
+    return (body: body, failure: null);
+  }
+
+  bool _applySimpleUpdateField(
+    String key,
+    Object? value,
+    Map<String, Object?> frontmatter,
+  ) {
+    if (_normalizedStringUpdateFieldKeys.contains(key)) {
+      frontmatter[key] = _normalizeNullableString(value);
+      return true;
+    }
+    if (_stringListUpdateFieldKeys.contains(key)) {
+      frontmatter[key] = _stringListValue(value);
+      return true;
+    }
+    return false;
+  }
+
+  IssueMutationFailure? _validatedUpdateFieldFailure({
+    required MapEntry<String, Object?> entry,
+    required Map<String, Object?> frontmatter,
+    required TrackerSnapshot snapshot,
+    required TrackStateIssue issue,
+  }) {
+    if (entry.key == 'summary') {
+      return _summaryUpdateFailure(entry.value, frontmatter);
+    }
+    if (entry.key == 'priority') {
+      return _priorityUpdateFailure(entry.value, snapshot, frontmatter);
+    }
+    if (entry.key == 'resolution') {
+      return _resolutionUpdateFailure(
+        entry.value,
+        snapshot,
+        issue,
+        frontmatter,
+      );
+    }
+    return null;
+  }
+
+  IssueMutationFailure? _summaryUpdateFailure(
+    Object? value,
+    Map<String, Object?> frontmatter,
+  ) {
+    final summary = _normalizeNullableString(value);
+    if (summary == null || summary.isEmpty) {
+      return const IssueMutationFailure(
+        category: IssueMutationErrorCategory.validation,
+        message: 'Summary cannot be empty.',
+      );
+    }
+    frontmatter['summary'] = summary;
+    return null;
+  }
+
+  IssueMutationFailure? _priorityUpdateFailure(
+    Object? value,
+    TrackerSnapshot snapshot,
+    Map<String, Object?> frontmatter,
+  ) {
+    final priorityDefinition = _resolveConfigEntry(
+      value?.toString(),
+      snapshot.project.priorityDefinitions,
+    );
+    if (priorityDefinition == null) {
+      return IssueMutationFailure(
+        category: IssueMutationErrorCategory.validation,
+        message: 'Unknown priority $value.',
+      );
+    }
+    frontmatter['priority'] = priorityDefinition.id;
+    return null;
+  }
+
+  IssueMutationFailure? _resolutionUpdateFailure(
+    Object? value,
+    TrackerSnapshot snapshot,
+    TrackStateIssue issue,
+    Map<String, Object?> frontmatter,
+  ) {
+    final resolutionDefinition = _resolveResolutionForUpdate(
+      snapshot.project,
+      issue,
+      value,
+    );
+    if (resolutionDefinition.failure != null) {
+      return resolutionDefinition.failure;
+    }
+    frontmatter['resolution'] = resolutionDefinition.value;
+    return null;
+  }
+
+  String _updatedBodyAfterField(MapEntry<String, Object?> entry, String body) {
+    if (entry.key == 'summary') {
+      return _upsertSection(
+        body,
+        'Summary',
+        _normalizeNullableString(entry.value)!,
+      );
+    }
+    if (entry.key == 'description') {
+      return _upsertSection(
+        body,
+        'Description',
+        _normalizeNullableString(entry.value) ?? '',
+      );
+    }
+    return body;
+  }
+
+  Future<List<RepositoryFileChange>> _updateFieldChanges({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required TrackerSnapshot snapshot,
+    required TrackStateIssue issue,
+    required String markdown,
+    required String? fileRevision,
+    required Map<String, Object?> frontmatter,
+    required String body,
+    required Map<String, Object?> fields,
+  }) async {
+    final updatedIndexState = _issueIndexStateFromFrontmatter(
+      issue: issue,
+      frontmatter: frontmatter,
+      body: body,
+      project: snapshot.project,
+    );
+    final indexPath = '${snapshot.project.key}/.trackstate/index/issues.json';
+    final changes = <RepositoryFileChange>[
+      RepositoryTextFileChange(
+        path: issue.storagePath,
+        content: markdown,
+        expectedRevision: fileRevision,
+      ),
+      RepositoryTextFileChange(
+        path: indexPath,
+        content:
+            '${jsonEncode(_repositoryIndexJson([for (final candidate in snapshot.issues)
+              if (candidate.key == issue.key) updatedIndexState else _IssueIndexState.fromIssue(candidate)]))}\n',
+        expectedRevision: await _existingTextRevision(
+          provider,
+          path: indexPath,
+          ref: writeBranch,
+          blobPaths: blobPaths,
+        ),
+      ),
+    ];
+    if (fields.containsKey('acceptanceCriteria')) {
+      changes.add(
+        await _acceptanceCriteriaChange(
+          provider: provider,
+          writeBranch: writeBranch,
+          blobPaths: blobPaths,
+          acceptancePath:
+              '${_issueRoot(issue.storagePath)}/acceptance_criteria.md',
+          value: fields['acceptanceCriteria'],
+        ),
+      );
+    }
+    return changes;
+  }
+
+  Future<RepositoryFileChange> _acceptanceCriteriaChange({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required String acceptancePath,
+    required Object? value,
+  }) async {
+    final acceptanceCriteria = _normalizeAcceptanceCriteriaContent(value);
+    if (acceptanceCriteria == null) {
+      return RepositoryDeleteFileChange(
+        path: acceptancePath,
+        expectedRevision: await _existingTextRevision(
+          provider,
+          path: acceptancePath,
+          ref: writeBranch,
+          blobPaths: blobPaths,
+        ),
+      );
+    }
+    return RepositoryTextFileChange(
+      path: acceptancePath,
+      content: acceptanceCriteria,
+      expectedRevision: await _existingTextRevision(
+        provider,
+        path: acceptancePath,
+        ref: writeBranch,
+        blobPaths: blobPaths,
+      ),
+    );
   }
 
   Future<IssueMutationResult<List<TrackStateConfigEntry>>>
@@ -731,249 +951,19 @@ class IssueMutationService {
           details: hierarchy.failure!.details,
         );
       }
-      if (hierarchy.parentKey == issue.parentKey &&
-          hierarchy.epicKey == issue.epicKey) {
+      if (_isUnchangedHierarchy(issue, hierarchy)) {
         return IssueMutationResult.success(
           operation: operation,
           issueKey: issueKey,
           value: issue,
         );
       }
-
-      final writeBranch = await provider.resolveWriteBranch();
-      final tree = await provider.listTree(ref: writeBranch);
-      final blobPaths = tree
-          .where((entry) => entry.type == 'blob')
-          .map((entry) => entry.path)
-          .toSet();
-      final oldRoot = _issueRoot(issue.storagePath);
-      final newRoot = hierarchy.issueRoot(snapshot.project.key, issueKey);
-      final subtreeIssues =
-          snapshot.issues
-              .where(
-                (candidate) =>
-                    candidate.storagePath == issue.storagePath ||
-                    candidate.storagePath.startsWith('$oldRoot/'),
-              )
-              .toList()
-            ..sort(
-              (left, right) => left.storagePath.compareTo(right.storagePath),
-            );
-
-      final subtreePaths =
-          blobPaths
-              .where(
-                (path) =>
-                    path == issue.storagePath || path.startsWith('$oldRoot/'),
-              )
-              .toList()
-            ..sort();
-      for (final path in subtreePaths) {
-        final newPath = '$newRoot${path.substring(oldRoot.length)}';
-        if (blobPaths.contains(newPath) && !subtreePaths.contains(newPath)) {
-          return _failure(
-            operation: operation,
-            issueKey: issueKey,
-            category: IssueMutationErrorCategory.conflict,
-            message: 'Target path $newPath already exists.',
-          );
-        }
-      }
-
-      final movedStateByKey = <String, _IssueIndexState>{};
-      final updatedMarkdownByKey = <String, String>{};
-      final changes = <RepositoryFileChange>[];
-      final newEpicForSubtree = issue.isEpic ? issue.key : hierarchy.epicKey;
-      for (final path in subtreePaths) {
-        final newPath = '$newRoot${path.substring(oldRoot.length)}';
-        if (path.endsWith('/main.md')) {
-          final file = await provider.readTextFile(path, ref: writeBranch);
-          final document = _IssueDocument.parse(file.content);
-          final frontmatter = {...document.frontmatter};
-          final currentKey = frontmatter['key']?.toString() ?? '';
-          final isMovedIssue = currentKey == issueKey;
-          final descendantEpicKey = isMovedIssue
-              ? hierarchy.epicKey
-              : (issue.isEpic ? issue.key : newEpicForSubtree);
-          if (isMovedIssue) {
-            frontmatter['parent'] = hierarchy.parentKey;
-          }
-          if (currentKey != issueKey || !issue.isEpic) {
-            frontmatter['epic'] = descendantEpicKey;
-          } else {
-            frontmatter['epic'] = null;
-          }
-          frontmatter['updated'] = DateTime.now().toUtc().toIso8601String();
-          final updatedMarkdown = _writeIssueMarkdown(
-            frontmatter: frontmatter,
-            body: document.body,
-          );
-          updatedMarkdownByKey[currentKey] = updatedMarkdown;
-          changes.add(
-            RepositoryTextFileChange(
-              path: newPath,
-              content: updatedMarkdown,
-              expectedRevision: await _existingTextRevision(
-                provider,
-                path: newPath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          );
-          final snapshotIssue = subtreeIssues.firstWhere(
-            (candidate) => candidate.key == currentKey,
-          );
-          movedStateByKey[currentKey] = _IssueIndexState(
-            key: currentKey,
-            storagePath: newPath,
-            parentKey: isMovedIssue
-                ? hierarchy.parentKey
-                : snapshotIssue.parentKey,
-            epicKey: currentKey == issueKey && issue.isEpic
-                ? null
-                : descendantEpicKey,
-            isArchived: snapshotIssue.isArchived,
-            summary: snapshotIssue.summary,
-            issueTypeId: snapshotIssue.issueTypeId,
-            statusId: snapshotIssue.statusId,
-            priorityId: snapshotIssue.priorityId,
-            assignee: snapshotIssue.assignee,
-            labels: snapshotIssue.labels,
-            updatedLabel:
-                frontmatter['updated']?.toString() ??
-                snapshotIssue.updatedLabel,
-            links: snapshotIssue.links
-                .where((link) => link.direction == 'outward')
-                .toList(growable: false),
-            resolutionId: snapshotIssue.resolutionId,
-          );
-        } else if (_isAttachmentMetadataPath(path)) {
-          final file = await provider.readTextFile(path, ref: writeBranch);
-          changes.add(
-            RepositoryTextFileChange(
-              path: newPath,
-              content: _rebaseAttachmentMetadataContent(
-                file.content,
-                oldRoot: _issueRoot(path),
-                newRoot: _issueRoot(newPath),
-              ),
-              expectedRevision: await _existingTextRevision(
-                provider,
-                path: newPath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          );
-        } else if (_isTextArtifactPath(path)) {
-          final file = await provider.readTextFile(path, ref: writeBranch);
-          changes.add(
-            RepositoryTextFileChange(
-              path: newPath,
-              content: file.content,
-              expectedRevision: await _existingTextRevision(
-                provider,
-                path: newPath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          );
-        } else {
-          final attachment = await provider.readAttachment(
-            path,
-            ref: writeBranch,
-          );
-          changes.add(
-            RepositoryBinaryFileChange(
-              path: newPath,
-              bytes: attachment.bytes,
-              expectedRevision: await _existingBinaryRevision(
-                provider,
-                path: newPath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          );
-        }
-        changes.add(
-          RepositoryDeleteFileChange(
-            path: path,
-            expectedRevision: await _existingRevisionForDelete(
-              provider,
-              path: path,
-              ref: writeBranch,
-              blobPaths: blobPaths,
-            ),
-          ),
-        );
-      }
-
-      final indexPath = '${snapshot.project.key}/.trackstate/index/issues.json';
-      final updatedIndexStates = [
-        for (final candidate in snapshot.issues)
-          movedStateByKey[candidate.key] ??
-              _IssueIndexState.fromIssue(candidate),
-      ];
-      changes.add(
-        RepositoryTextFileChange(
-          path: indexPath,
-          content: '${jsonEncode(_repositoryIndexJson(updatedIndexStates))}\n',
-          expectedRevision: await _existingTextRevision(
-            provider,
-            path: indexPath,
-            ref: writeBranch,
-            blobPaths: blobPaths,
-          ),
-        ),
-      );
-
-      final commitResult = await mutator.applyFileChanges(
-        RepositoryFileChangeRequest(
-          branch: writeBranch,
-          message: 'Move $issueKey to canonical hierarchy',
-          changes: changes,
-        ),
-      );
-      final pathByKey = {
-        for (final state in updatedIndexStates) state.key: state.storagePath,
-      };
-      final updatedIssues = [
-        for (final candidate in snapshot.issues)
-          if (movedStateByKey.containsKey(candidate.key))
-            _retargetIssueForHierarchyMove(
-              candidate,
-              state: movedStateByKey[candidate.key]!,
-              pathByKey: pathByKey,
-              rawMarkdown: updatedMarkdownByKey[candidate.key],
-            )
-          else
-            candidate,
-      ]..sort((left, right) => left.key.compareTo(right.key));
-      providerRepository.replaceCachedState(
-        snapshot: TrackerSnapshot(
-          project: snapshot.project,
-          issues: updatedIssues,
-          repositoryIndex: _deriveRepositoryIndex(
-            updatedIssues,
-            snapshot.repositoryIndex.deleted,
-          ),
-          loadWarnings: snapshot.loadWarnings,
-          readiness: snapshot.readiness,
-          startupRecovery: snapshot.startupRecovery,
-        ),
-        tree: await provider.listTree(ref: writeBranch),
-      );
-      providerRepository.markHostedTreeStale();
-      return IssueMutationResult.success(
-        operation: operation,
-        issueKey: issueKey,
-        value: updatedIssues.firstWhere(
-          (candidate) => candidate.key == issueKey,
-        ),
-        revision: commitResult.revision,
+      return await _performHierarchyMove(
+        providerRepository: providerRepository,
+        mutator: mutator,
+        snapshot: snapshot,
+        issue: issue,
+        hierarchy: hierarchy,
       );
     } catch (error) {
       return _mapError<TrackStateIssue>(
@@ -982,6 +972,428 @@ class IssueMutationService {
         error: error,
       );
     }
+  }
+
+  bool _isUnchangedHierarchy(
+    TrackStateIssue issue,
+    _HierarchyResolution hierarchy,
+  ) =>
+      hierarchy.parentKey == issue.parentKey &&
+      hierarchy.epicKey == issue.epicKey;
+
+  Future<IssueMutationResult<TrackStateIssue>> _performHierarchyMove({
+    required ProviderBackedTrackStateRepository providerRepository,
+    required RepositoryFileMutator mutator,
+    required TrackerSnapshot snapshot,
+    required TrackStateIssue issue,
+    required _HierarchyResolution hierarchy,
+  }) async {
+    const operation = 'reassign';
+    final provider = providerRepository.providerAdapter;
+    final writeBranch = await provider.resolveWriteBranch();
+    final tree = await provider.listTree(ref: writeBranch);
+    final blobPaths = tree
+        .where((entry) => entry.type == 'blob')
+        .map((entry) => entry.path)
+        .toSet();
+    final oldRoot = _issueRoot(issue.storagePath);
+    final newRoot = hierarchy.issueRoot(snapshot.project.key, issue.key);
+    final subtreeIssues = _collectSubtreeIssues(snapshot, issue, oldRoot);
+    final subtreePaths = _collectSubtreePaths(blobPaths, issue, oldRoot);
+    final conflictingPath = _findSubtreeTargetConflict(
+      subtreePaths: subtreePaths,
+      blobPaths: blobPaths,
+      newRoot: newRoot,
+      oldRoot: oldRoot,
+    );
+    if (conflictingPath != null) {
+      return _failure(
+        operation: operation,
+        issueKey: issue.key,
+        category: IssueMutationErrorCategory.conflict,
+        message: 'Target path $conflictingPath already exists.',
+      );
+    }
+
+    final movedStateByKey = <String, _IssueIndexState>{};
+    final updatedMarkdownByKey = <String, String>{};
+    final changes = await _buildSubtreeMoveChanges(
+      provider: provider,
+      writeBranch: writeBranch,
+      blobPaths: blobPaths,
+      oldRoot: oldRoot,
+      newRoot: newRoot,
+      subtreePaths: subtreePaths,
+      subtreeIssues: subtreeIssues,
+      issueKey: issue.key,
+      issue: issue,
+      hierarchy: hierarchy,
+      movedStateByKey: movedStateByKey,
+      updatedMarkdownByKey: updatedMarkdownByKey,
+    );
+
+    final indexPath = '${snapshot.project.key}/.trackstate/index/issues.json';
+    final updatedIndexStates = [
+      for (final candidate in snapshot.issues)
+        movedStateByKey[candidate.key] ??
+            _IssueIndexState.fromIssue(candidate),
+    ];
+    changes.add(
+      RepositoryTextFileChange(
+        path: indexPath,
+        content: '${jsonEncode(_repositoryIndexJson(updatedIndexStates))}\n',
+        expectedRevision: await _existingTextRevision(
+          provider,
+          path: indexPath,
+          ref: writeBranch,
+          blobPaths: blobPaths,
+        ),
+      ),
+    );
+
+    final commitResult = await mutator.applyFileChanges(
+      RepositoryFileChangeRequest(
+        branch: writeBranch,
+        message: 'Move ${issue.key} to canonical hierarchy',
+        changes: changes,
+      ),
+    );
+    return _commitHierarchyMove(
+      providerRepository: providerRepository,
+      provider: provider,
+      writeBranch: writeBranch,
+      issueKey: issue.key,
+      snapshot: snapshot,
+      updatedIndexStates: updatedIndexStates,
+      movedStateByKey: movedStateByKey,
+      updatedMarkdownByKey: updatedMarkdownByKey,
+      commitRevision: commitResult.revision,
+    );
+  }
+
+  List<TrackStateIssue> _collectSubtreeIssues(
+    TrackerSnapshot snapshot,
+    TrackStateIssue issue,
+    String oldRoot,
+  ) {
+    return snapshot.issues
+        .where(
+          (candidate) =>
+              candidate.storagePath == issue.storagePath ||
+              candidate.storagePath.startsWith('$oldRoot/'),
+        )
+        .toList()
+      ..sort((left, right) => left.storagePath.compareTo(right.storagePath));
+  }
+
+  List<String> _collectSubtreePaths(
+    Set<String> blobPaths,
+    TrackStateIssue issue,
+    String oldRoot,
+  ) {
+    return blobPaths
+        .where(
+          (path) =>
+              path == issue.storagePath || path.startsWith('$oldRoot/'),
+        )
+        .toList()
+      ..sort();
+  }
+
+  String? _findSubtreeTargetConflict({
+    required List<String> subtreePaths,
+    required Set<String> blobPaths,
+    required String newRoot,
+    required String oldRoot,
+  }) {
+    for (final path in subtreePaths) {
+      final newPath = '$newRoot${path.substring(oldRoot.length)}';
+      if (blobPaths.contains(newPath) && !subtreePaths.contains(newPath)) {
+        return newPath;
+      }
+    }
+    return null;
+  }
+
+  Future<List<RepositoryFileChange>> _buildSubtreeMoveChanges({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required String oldRoot,
+    required String newRoot,
+    required List<String> subtreePaths,
+    required List<TrackStateIssue> subtreeIssues,
+    required String issueKey,
+    required TrackStateIssue issue,
+    required _HierarchyResolution hierarchy,
+    required Map<String, _IssueIndexState> movedStateByKey,
+    required Map<String, String> updatedMarkdownByKey,
+  }) async {
+    final changes = <RepositoryFileChange>[];
+    for (final path in subtreePaths) {
+      final newPath = '$newRoot${path.substring(oldRoot.length)}';
+      changes.add(
+        await _moveSubtreeFile(
+          provider: provider,
+          writeBranch: writeBranch,
+          blobPaths: blobPaths,
+          path: path,
+          newPath: newPath,
+          issueKey: issueKey,
+          issue: issue,
+          hierarchy: hierarchy,
+          subtreeIssues: subtreeIssues,
+          movedStateByKey: movedStateByKey,
+          updatedMarkdownByKey: updatedMarkdownByKey,
+        ),
+      );
+      changes.add(
+        RepositoryDeleteFileChange(
+          path: path,
+          expectedRevision: await _existingRevisionForDelete(
+            provider,
+            path: path,
+            ref: writeBranch,
+            blobPaths: blobPaths,
+          ),
+        ),
+      );
+    }
+    return changes;
+  }
+
+  Future<RepositoryFileChange> _moveSubtreeFile({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required String path,
+    required String newPath,
+    required String issueKey,
+    required TrackStateIssue issue,
+    required _HierarchyResolution hierarchy,
+    required List<TrackStateIssue> subtreeIssues,
+    required Map<String, _IssueIndexState> movedStateByKey,
+    required Map<String, String> updatedMarkdownByKey,
+  }) async {
+    if (path.endsWith('/main.md')) {
+      return _moveSubtreeIssueFile(
+        provider: provider,
+        writeBranch: writeBranch,
+        blobPaths: blobPaths,
+        path: path,
+        newPath: newPath,
+        issueKey: issueKey,
+        issue: issue,
+        hierarchy: hierarchy,
+        subtreeIssues: subtreeIssues,
+        movedStateByKey: movedStateByKey,
+        updatedMarkdownByKey: updatedMarkdownByKey,
+      );
+    }
+    if (_isAttachmentMetadataPath(path)) {
+      final file = await provider.readTextFile(path, ref: writeBranch);
+      return RepositoryTextFileChange(
+        path: newPath,
+        content: _rebaseAttachmentMetadataContent(
+          file.content,
+          oldRoot: _issueRoot(path),
+          newRoot: _issueRoot(newPath),
+        ),
+        expectedRevision: await _existingTextRevision(
+          provider,
+          path: newPath,
+          ref: writeBranch,
+          blobPaths: blobPaths,
+        ),
+      );
+    }
+    if (_isTextArtifactPath(path)) {
+      final file = await provider.readTextFile(path, ref: writeBranch);
+      return RepositoryTextFileChange(
+        path: newPath,
+        content: file.content,
+        expectedRevision: await _existingTextRevision(
+          provider,
+          path: newPath,
+          ref: writeBranch,
+          blobPaths: blobPaths,
+        ),
+      );
+    }
+    final attachment = await provider.readAttachment(path, ref: writeBranch);
+    return RepositoryBinaryFileChange(
+      path: newPath,
+      bytes: attachment.bytes,
+      expectedRevision: await _existingBinaryRevision(
+        provider,
+        path: newPath,
+        ref: writeBranch,
+        blobPaths: blobPaths,
+      ),
+    );
+  }
+
+  Future<RepositoryFileChange> _moveSubtreeIssueFile({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required String path,
+    required String newPath,
+    required String issueKey,
+    required TrackStateIssue issue,
+    required _HierarchyResolution hierarchy,
+    required List<TrackStateIssue> subtreeIssues,
+    required Map<String, _IssueIndexState> movedStateByKey,
+    required Map<String, String> updatedMarkdownByKey,
+  }) async {
+    final file = await provider.readTextFile(path, ref: writeBranch);
+    final document = _IssueDocument.parse(file.content);
+    final frontmatter = {...document.frontmatter};
+    final currentKey = frontmatter['key']?.toString() ?? '';
+    final descendantEpicKey = _rewriteMovedIssueFrontmatter(
+      frontmatter,
+      currentKey: currentKey,
+      issueKey: issueKey,
+      issue: issue,
+      hierarchy: hierarchy,
+    );
+    frontmatter['updated'] = DateTime.now().toUtc().toIso8601String();
+    final updatedMarkdown = _writeIssueMarkdown(
+      frontmatter: frontmatter,
+      body: document.body,
+    );
+    updatedMarkdownByKey[currentKey] = updatedMarkdown;
+    final snapshotIssue = subtreeIssues.firstWhere(
+      (candidate) => candidate.key == currentKey,
+    );
+    movedStateByKey[currentKey] = _movedIssueIndexState(
+      snapshotIssue: snapshotIssue,
+      issueKey: issueKey,
+      movedIssueIsEpic: issue.isEpic,
+      currentKey: currentKey,
+      newPath: newPath,
+      hierarchyParentKey: hierarchy.parentKey,
+      descendantEpicKey: descendantEpicKey,
+      updated: frontmatter['updated'],
+    );
+    return RepositoryTextFileChange(
+      path: newPath,
+      content: updatedMarkdown,
+      expectedRevision: await _existingTextRevision(
+        provider,
+        path: newPath,
+        ref: writeBranch,
+        blobPaths: blobPaths,
+      ),
+    );
+  }
+
+  String? _rewriteMovedIssueFrontmatter(
+    Map<String, Object?> frontmatter, {
+    required String currentKey,
+    required String issueKey,
+    required TrackStateIssue issue,
+    required _HierarchyResolution hierarchy,
+  }) {
+    final isMovedIssue = currentKey == issueKey;
+    final newEpicForSubtree = issue.isEpic ? issue.key : hierarchy.epicKey;
+    final descendantEpicKey = isMovedIssue
+        ? hierarchy.epicKey
+        : (issue.isEpic ? issue.key : newEpicForSubtree);
+    if (isMovedIssue) {
+      frontmatter['parent'] = hierarchy.parentKey;
+    }
+    if (currentKey != issueKey || !issue.isEpic) {
+      frontmatter['epic'] = descendantEpicKey;
+    } else {
+      frontmatter['epic'] = null;
+    }
+    return descendantEpicKey;
+  }
+
+  _IssueIndexState _movedIssueIndexState({
+    required TrackStateIssue snapshotIssue,
+    required String issueKey,
+    required bool movedIssueIsEpic,
+    required String currentKey,
+    required String newPath,
+    required String? hierarchyParentKey,
+    required String? descendantEpicKey,
+    required Object? updated,
+  }) =>
+      _IssueIndexState(
+        key: currentKey,
+        storagePath: newPath,
+        parentKey: currentKey == issueKey
+            ? hierarchyParentKey
+            : snapshotIssue.parentKey,
+        epicKey: currentKey == issueKey && movedIssueIsEpic
+            ? null
+            : descendantEpicKey,
+        isArchived: snapshotIssue.isArchived,
+        summary: snapshotIssue.summary,
+        issueTypeId: snapshotIssue.issueTypeId,
+        statusId: snapshotIssue.statusId,
+        priorityId: snapshotIssue.priorityId,
+        assignee: snapshotIssue.assignee,
+        labels: snapshotIssue.labels,
+        updatedLabel: updated?.toString() ?? snapshotIssue.updatedLabel,
+        links: snapshotIssue.links
+            .where((link) => link.direction == 'outward')
+            .toList(growable: false),
+        resolutionId: snapshotIssue.resolutionId,
+      );
+
+  Future<IssueMutationResult<TrackStateIssue>> _commitHierarchyMove({
+    required ProviderBackedTrackStateRepository providerRepository,
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required String issueKey,
+    required TrackerSnapshot snapshot,
+    required List<_IssueIndexState> updatedIndexStates,
+    required Map<String, _IssueIndexState> movedStateByKey,
+    required Map<String, String> updatedMarkdownByKey,
+    required String? commitRevision,
+  }) async {
+    const operation = 'reassign';
+    final pathByKey = {
+      for (final state in updatedIndexStates) state.key: state.storagePath,
+    };
+    final updatedIssues = [
+      for (final candidate in snapshot.issues)
+        if (movedStateByKey.containsKey(candidate.key))
+          _retargetIssueForHierarchyMove(
+            candidate,
+            state: movedStateByKey[candidate.key]!,
+            pathByKey: pathByKey,
+            rawMarkdown: updatedMarkdownByKey[candidate.key],
+          )
+        else
+          candidate,
+    ]..sort((left, right) => left.key.compareTo(right.key));
+    providerRepository.replaceCachedState(
+      snapshot: TrackerSnapshot(
+        project: snapshot.project,
+        issues: updatedIssues,
+        repositoryIndex: _deriveRepositoryIndex(
+          updatedIssues,
+          snapshot.repositoryIndex.deleted,
+        ),
+        loadWarnings: snapshot.loadWarnings,
+        readiness: snapshot.readiness,
+        startupRecovery: snapshot.startupRecovery,
+      ),
+      tree: await provider.listTree(ref: writeBranch),
+    );
+    providerRepository.markHostedTreeStale();
+    return IssueMutationResult.success(
+      operation: operation,
+      issueKey: issueKey,
+      value: updatedIssues.firstWhere(
+        (candidate) => candidate.key == issueKey,
+      ),
+      revision: commitRevision,
+    );
   }
 
   Future<IssueMutationResult<TrackStateIssue>> addComment({
@@ -1065,80 +1477,46 @@ class IssueMutationService {
       }
       final snapshot = resolution.snapshot!;
       final issue = resolution.issue!;
-      final normalizedIssueKey = _normalizedIssueKey(issue.key);
-      final normalizedTargetKey = _normalizedIssueKey(targetKey);
-      if (normalizedIssueKey == normalizedTargetKey) {
-        return _failure(
-          operation: operation,
-          issueKey: issueKey,
-          category: IssueMutationErrorCategory.validation,
-          message:
-              'Issue $issueKey cannot be linked to itself using target key $targetKey.',
-          details: <String, Object?>{'targetKey': targetKey},
-        );
-      }
-      final target = snapshot.issues.where(
-        (candidate) => candidate.key == targetKey,
+      final validationFailure = _linkValidationFailure(
+        issue: issue,
+        issueKey: issueKey,
+        targetKey: targetKey,
+        type: type,
+        snapshot: snapshot,
       );
-      if (target.isEmpty) {
+      if (validationFailure != null) {
         return _failure(
           operation: operation,
           issueKey: issueKey,
-          category: IssueMutationErrorCategory.notFound,
-          message: 'Could not find linked issue $targetKey.',
+          category: validationFailure.category,
+          message: validationFailure.message,
+          details: validationFailure.details,
         );
       }
-
-      final normalizedLink = _normalizeLinkType(type);
-      if (normalizedLink == null) {
-        return _failure(
-          operation: operation,
-          issueKey: issueKey,
-          category: IssueMutationErrorCategory.validation,
-          message: 'Unsupported link type $type.',
-        );
-      }
+      final normalizedLink = _normalizeLinkType(type)!;
 
       final provider = providerRepository.providerAdapter;
       final writeBranch = await provider.resolveWriteBranch();
-      final targetIssue = target.first;
-      final storesCanonicalOutwardLink = normalizedLink.direction == 'inward';
-      final canonicalSourceIssue = storesCanonicalOutwardLink
-          ? targetIssue
-          : issue;
-      final canonicalTargetKey = storesCanonicalOutwardLink
-          ? issue.key
-          : targetKey;
-      final issueRoot = _issueRoot(
-        storesCanonicalOutwardLink
-            ? targetIssue.storagePath
-            : issue.storagePath,
+      final targetIssue = snapshot.issues.firstWhere(
+        (candidate) => candidate.key == targetKey,
       );
-      final linksPath = '$issueRoot/links.json';
+      final endpoint = _canonicalLinkEndpoint(
+        issue: issue,
+        targetIssue: targetIssue,
+        targetKey: targetKey,
+        normalizedLink: normalizedLink,
+      );
+      final linksPath = '${endpoint.issueRoot}/links.json';
       final blobPaths = await _blobPaths(provider, writeBranch);
-      final existingLinks = [
-        for (final link in canonicalSourceIssue.links)
-          if (link.direction == 'outward') link,
-      ];
-      final duplicate = existingLinks.any(
-        (entry) =>
-            entry.type == normalizedLink.type &&
-            entry.targetKey == canonicalTargetKey &&
-            entry.direction == 'outward',
+      final existingLinks = _mergedOutwardLinks(
+        sourceIssue: endpoint.sourceIssue,
+        normalizedLink: normalizedLink,
+        canonicalTargetKey: endpoint.targetKey,
       );
-      if (!duplicate) {
-        existingLinks.add(
-          IssueLink(
-            type: normalizedLink.type,
-            targetKey: canonicalTargetKey,
-            direction: 'outward',
-          ),
-        );
-      }
       final indexPath = '${snapshot.project.key}/.trackstate/index/issues.json';
       final updatedIndexStates = [
         for (final candidate in snapshot.issues)
-          if (candidate.key == canonicalSourceIssue.key)
+          if (candidate.key == endpoint.sourceIssue.key)
             _IssueIndexState.fromIssue(candidate.copyWith(links: existingLinks))
           else
             _IssueIndexState.fromIssue(candidate),
@@ -1148,40 +1526,17 @@ class IssueMutationService {
         provider: provider,
         branch: writeBranch,
         message: message,
-        changes: [
-          if (blobPaths.contains(linksPath))
-            RepositoryDeleteFileChange(
-              path: linksPath,
-              expectedRevision: await _existingRevisionForDelete(
-                provider,
-                path: linksPath,
-                ref: writeBranch,
-                blobPaths: blobPaths,
-              ),
-            ),
-          RepositoryTextFileChange(
-            path: indexPath,
-            content:
-                '${jsonEncode(_repositoryIndexJson(updatedIndexStates))}\n',
-            expectedRevision: await _existingTextRevision(
-              provider,
-              path: indexPath,
-              ref: writeBranch,
-              blobPaths: blobPaths,
-            ),
-          ),
-          RepositoryTextFileChange(
-            path: 'links.json',
-            content:
-                '${jsonEncode(_linksJson(_repositoryRootLinks(snapshot.issues, updatedIssueKey: canonicalSourceIssue.key, updatedLinks: existingLinks)))}\n',
-            expectedRevision: await _existingTextRevision(
-              provider,
-              path: 'links.json',
-              ref: writeBranch,
-              blobPaths: blobPaths,
-            ),
-          ),
-        ],
+        changes: await _linkChanges(
+          provider: provider,
+          writeBranch: writeBranch,
+          blobPaths: blobPaths,
+          linksPath: linksPath,
+          indexPath: indexPath,
+          snapshot: snapshot,
+          updatedIndexStates: updatedIndexStates,
+          updatedIssueKey: endpoint.sourceIssue.key,
+          existingLinks: existingLinks,
+        ),
       );
       providerRepository.markHostedTreeStale();
       final refreshed = await providerRepository.loadSnapshot();
@@ -1201,6 +1556,127 @@ class IssueMutationService {
       );
     }
   }
+
+  IssueMutationFailure? _linkValidationFailure({
+    required TrackStateIssue issue,
+    required String issueKey,
+    required String targetKey,
+    required String type,
+    required TrackerSnapshot snapshot,
+  }) {
+    if (_normalizedIssueKey(issue.key) == _normalizedIssueKey(targetKey)) {
+      return IssueMutationFailure(
+        category: IssueMutationErrorCategory.validation,
+        message:
+            'Issue $issueKey cannot be linked to itself using target key $targetKey.',
+        details: <String, Object?>{'targetKey': targetKey},
+      );
+    }
+    final target = snapshot.issues.where(
+      (candidate) => candidate.key == targetKey,
+    );
+    if (target.isEmpty) {
+      return IssueMutationFailure(
+        category: IssueMutationErrorCategory.notFound,
+        message: 'Could not find linked issue $targetKey.',
+      );
+    }
+    if (_normalizeLinkType(type) == null) {
+      return IssueMutationFailure(
+        category: IssueMutationErrorCategory.validation,
+        message: 'Unsupported link type $type.',
+      );
+    }
+    return null;
+  }
+
+  ({TrackStateIssue sourceIssue, String targetKey, String issueRoot})
+  _canonicalLinkEndpoint({
+    required TrackStateIssue issue,
+    required TrackStateIssue targetIssue,
+    required String targetKey,
+    required _NormalizedLink normalizedLink,
+  }) {
+    final storesCanonicalOutwardLink = normalizedLink.direction == 'inward';
+    final sourceIssue = storesCanonicalOutwardLink ? targetIssue : issue;
+    return (
+      sourceIssue: sourceIssue,
+      targetKey: storesCanonicalOutwardLink ? issue.key : targetKey,
+      issueRoot: _issueRoot(sourceIssue.storagePath),
+    );
+  }
+
+  List<IssueLink> _mergedOutwardLinks({
+    required TrackStateIssue sourceIssue,
+    required _NormalizedLink normalizedLink,
+    required String canonicalTargetKey,
+  }) {
+    final existingLinks = [
+      for (final link in sourceIssue.links)
+        if (link.direction == 'outward') link,
+    ];
+    final duplicate = existingLinks.any(
+      (entry) =>
+          entry.type == normalizedLink.type &&
+          entry.targetKey == canonicalTargetKey &&
+          entry.direction == 'outward',
+    );
+    if (!duplicate) {
+      existingLinks.add(
+        IssueLink(
+          type: normalizedLink.type,
+          targetKey: canonicalTargetKey,
+          direction: 'outward',
+        ),
+      );
+    }
+    return existingLinks;
+  }
+
+  Future<List<RepositoryFileChange>> _linkChanges({
+    required TrackStateProviderAdapter provider,
+    required String writeBranch,
+    required Set<String> blobPaths,
+    required String linksPath,
+    required String indexPath,
+    required TrackerSnapshot snapshot,
+    required List<_IssueIndexState> updatedIndexStates,
+    required String updatedIssueKey,
+    required List<IssueLink> existingLinks,
+  }) async =>
+      [
+        if (blobPaths.contains(linksPath))
+          RepositoryDeleteFileChange(
+            path: linksPath,
+            expectedRevision: await _existingRevisionForDelete(
+              provider,
+              path: linksPath,
+              ref: writeBranch,
+              blobPaths: blobPaths,
+            ),
+          ),
+        RepositoryTextFileChange(
+          path: indexPath,
+          content: '${jsonEncode(_repositoryIndexJson(updatedIndexStates))}\n',
+          expectedRevision: await _existingTextRevision(
+            provider,
+            path: indexPath,
+            ref: writeBranch,
+            blobPaths: blobPaths,
+          ),
+        ),
+        RepositoryTextFileChange(
+          path: 'links.json',
+          content:
+              '${jsonEncode(_linksJson(_repositoryRootLinks(snapshot.issues, updatedIssueKey: updatedIssueKey, updatedLinks: existingLinks)))}\n',
+          expectedRevision: await _existingTextRevision(
+            provider,
+            path: 'links.json',
+            ref: writeBranch,
+            blobPaths: blobPaths,
+          ),
+        ),
+      ];
 
   Future<IssueMutationResult<TrackStateIssue>> archiveIssue(
     String issueKey,
@@ -1362,35 +1838,91 @@ class IssueMutationService {
     final normalized = error is TrackStateProviderException
         ? error.message
         : '$error';
-    final lower = normalized.toLowerCase();
-    late final IssueMutationErrorCategory category;
-    if (lower.contains('write access')) {
-      category = IssueMutationErrorCategory.permission;
-    } else if (lower.contains('not find')) {
-      category = IssueMutationErrorCategory.notFound;
-    } else if (lower.contains('staged or unstaged') ||
-        (lower.contains('commit') &&
-            lower.contains('stash') &&
-            lower.contains('clean'))) {
-      category = IssueMutationErrorCategory.dirtyWorktree;
-    } else if (lower.contains('changed in the current branch') ||
-        lower.contains('already exists')) {
-      category = IssueMutationErrorCategory.conflict;
-    } else if (lower.contains('workflow') ||
-        lower.contains('unknown') ||
-        lower.contains('still has child issues')) {
-      category = IssueMutationErrorCategory.validation;
-    } else {
-      category = IssueMutationErrorCategory.providerFailure;
-    }
     return _failure(
       operation: operation,
       issueKey: issueKey,
-      category: category,
+      category: _errorCategoryFor(normalized.toLowerCase()),
       message: normalized,
       details: providerDetails,
     );
   }
+
+  IssueMutationErrorCategory _errorCategoryFor(String lower) {
+    if (lower.contains('write access')) {
+      return IssueMutationErrorCategory.permission;
+    }
+    if (lower.contains('not find')) {
+      return IssueMutationErrorCategory.notFound;
+    }
+    if (_isDirtyWorktreeMessage(lower)) {
+      return IssueMutationErrorCategory.dirtyWorktree;
+    }
+    if (lower.contains('changed in the current branch') ||
+        lower.contains('already exists')) {
+      return IssueMutationErrorCategory.conflict;
+    }
+    if (_isValidationMessage(lower)) {
+      return IssueMutationErrorCategory.validation;
+    }
+    return IssueMutationErrorCategory.providerFailure;
+  }
+
+  bool _isDirtyWorktreeMessage(String lower) =>
+      lower.contains('staged or unstaged') ||
+      (lower.contains('commit') &&
+          lower.contains('stash') &&
+          lower.contains('clean'));
+
+  bool _isValidationMessage(String lower) =>
+      lower.contains('workflow') ||
+      lower.contains('unknown') ||
+      lower.contains('still has child issues');
+}
+
+const _prohibitedUpdateFieldKeys = {
+  'status',
+  'issueType',
+  'parent',
+  'epic',
+  'archived',
+};
+
+const _validatedUpdateFieldKeys = {
+  'summary',
+  'description',
+  'priority',
+  'resolution',
+};
+
+const _normalizedStringUpdateFieldKeys = {'assignee', 'reporter'};
+
+const _stringListUpdateFieldKeys = {
+  'labels',
+  'components',
+  'fixVersions',
+  'watchers',
+};
+
+class _CreateIssueDefinitions {
+  const _CreateIssueDefinitions({
+    this.issueType,
+    this.priority,
+    this.status,
+    this.failure,
+  });
+
+  factory _CreateIssueDefinitions.missingDefaults() =>
+      const _CreateIssueDefinitions(
+        failure: IssueMutationFailure(
+          category: IssueMutationErrorCategory.validation,
+          message: 'Project configuration is missing required issue defaults.',
+        ),
+      );
+
+  final TrackStateConfigEntry? issueType;
+  final TrackStateConfigEntry? priority;
+  final TrackStateConfigEntry? status;
+  final IssueMutationFailure? failure;
 }
 
 class _ResolvedIssue {
@@ -1757,70 +2289,103 @@ _HierarchyResolution _resolveHierarchyForCreate({
     );
   }
   if (normalizedParentKey != null) {
-    final parent = snapshot.issues.where(
-      (candidate) => candidate.key == normalizedParentKey,
-    );
-    if (parent.isEmpty) {
-      return const _HierarchyResolution(
-        failure: IssueMutationFailure(
-          category: IssueMutationErrorCategory.notFound,
-          message: 'Could not find parent issue.',
-        ),
-      );
-    }
-    final parentIssue = parent.single;
-    if (parentIssue.isEpic) {
-      return _HierarchyResolution(
-        parentKey: null,
-        epicKey: parentIssue.key,
-        epicIssue: parentIssue,
-      );
-    }
-    final inheritedEpic = parentIssue.epicKey;
-    if (normalizedEpicKey != null && normalizedEpicKey != inheritedEpic) {
-      return const _HierarchyResolution(
-        failure: IssueMutationFailure(
-          category: IssueMutationErrorCategory.validation,
-          message:
-              'Explicit epic does not match the selected parent hierarchy.',
-        ),
-      );
-    }
-    TrackStateIssue? epicIssue;
-    if (inheritedEpic != null) {
-      final inheritedEpicMatches = snapshot.issues.where(
-        (candidate) => candidate.key == inheritedEpic,
-      );
-      if (inheritedEpicMatches.isEmpty) {
-        return const _HierarchyResolution(
-          failure: IssueMutationFailure(
-            category: IssueMutationErrorCategory.notFound,
-            message: 'Could not find epic issue.',
-          ),
-        );
-      }
-      epicIssue = inheritedEpicMatches.single;
-      if (!epicIssue.isEpic) {
-        return const _HierarchyResolution(
-          failure: IssueMutationFailure(
-            category: IssueMutationErrorCategory.validation,
-            message: 'Explicit epic target must reference an epic issue.',
-          ),
-        );
-      }
-    }
-    return _HierarchyResolution(
-      parentKey: parentIssue.key,
-      epicKey: inheritedEpic,
-      parentIssue: parentIssue,
-      epicIssue: epicIssue,
+    return _resolveHierarchyWithParent(
+      snapshot: snapshot,
+      parentKey: normalizedParentKey,
+      epicKey: normalizedEpicKey,
     );
   }
   if (normalizedEpicKey == null) {
     return const _HierarchyResolution();
   }
+  return _resolveExplicitEpic(snapshot: snapshot, epicKey: normalizedEpicKey);
+}
+
+_HierarchyResolution _resolveHierarchyWithParent({
+  required TrackerSnapshot snapshot,
+  required String parentKey,
+  required String? epicKey,
+}) {
+  final parent = snapshot.issues.where(
+    (candidate) => candidate.key == parentKey,
+  );
+  if (parent.isEmpty) {
+    return const _HierarchyResolution(
+      failure: IssueMutationFailure(
+        category: IssueMutationErrorCategory.notFound,
+        message: 'Could not find parent issue.',
+      ),
+    );
+  }
+  final parentIssue = parent.single;
+  if (parentIssue.isEpic) {
+    return _HierarchyResolution(
+      parentKey: null,
+      epicKey: parentIssue.key,
+      epicIssue: parentIssue,
+    );
+  }
+  final inheritedEpic = parentIssue.epicKey;
+  if (epicKey != null && epicKey != inheritedEpic) {
+    return const _HierarchyResolution(
+      failure: IssueMutationFailure(
+        category: IssueMutationErrorCategory.validation,
+        message: 'Explicit epic does not match the selected parent hierarchy.',
+      ),
+    );
+  }
+  TrackStateIssue? epicIssue;
+  if (inheritedEpic != null) {
+    final inherited = _resolveInheritedEpic(
+      snapshot: snapshot,
+      inheritedEpic: inheritedEpic,
+    );
+    if (inherited.failure != null) {
+      return inherited;
+    }
+    epicIssue = inherited.epicIssue;
+  }
+  return _HierarchyResolution(
+    parentKey: parentIssue.key,
+    epicKey: inheritedEpic,
+    parentIssue: parentIssue,
+    epicIssue: epicIssue,
+  );
+}
+
+_HierarchyResolution _resolveInheritedEpic({
+  required TrackerSnapshot snapshot,
+  required String inheritedEpic,
+}) {
+  final inheritedEpicMatches = snapshot.issues.where(
+    (candidate) => candidate.key == inheritedEpic,
+  );
+  if (inheritedEpicMatches.isEmpty) {
+    return const _HierarchyResolution(
+      failure: IssueMutationFailure(
+        category: IssueMutationErrorCategory.notFound,
+        message: 'Could not find epic issue.',
+      ),
+    );
+  }
+  final epicIssue = inheritedEpicMatches.single;
+  if (!epicIssue.isEpic) {
+    return const _HierarchyResolution(
+      failure: IssueMutationFailure(
+        category: IssueMutationErrorCategory.validation,
+        message: 'Explicit epic target must reference an epic issue.',
+      ),
+    );
+  }
+  return _HierarchyResolution(epicKey: inheritedEpic, epicIssue: epicIssue);
+}
+
+_HierarchyResolution _resolveExplicitEpic({
+  required TrackerSnapshot snapshot,
+  required String epicKey,
+}) {
   final epic = snapshot.issues.where(
-    (candidate) => candidate.key == normalizedEpicKey,
+    (candidate) => candidate.key == epicKey,
   );
   if (epic.isEmpty) {
     return const _HierarchyResolution(
@@ -1839,9 +2404,8 @@ _HierarchyResolution _resolveHierarchyForCreate({
       ),
     );
   }
-  return _HierarchyResolution(epicKey: normalizedEpicKey, epicIssue: epicIssue);
+  return _HierarchyResolution(epicKey: epicKey, epicIssue: epicIssue);
 }
-
 _HierarchyResolution _resolveHierarchyForMove({
   required TrackerSnapshot snapshot,
   required TrackStateIssue issue,
@@ -1902,24 +2466,58 @@ Future<RepositoryCommitResult> _applyChanges({
   required String message,
   required List<RepositoryFileChange> changes,
 }) async {
-  final singleChange = changes.length == 1 ? changes.single : null;
-  if (singleChange is RepositoryTextFileChange) {
-    final result = await provider.writeTextFile(
-      RepositoryWriteRequest(
-        path: singleChange.path,
-        content: singleChange.content,
-        message: message,
-        branch: branch,
-        expectedRevision: singleChange.expectedRevision,
-      ),
-    );
-    return RepositoryCommitResult(
-      branch: result.branch,
+  final singleChange = _singleTextChange(changes);
+  if (singleChange != null) {
+    return _writeSingleTextChange(
+      provider: provider,
+      branch: branch,
       message: message,
-      revision: result.revision,
+      change: singleChange,
     );
   }
+  return _applyMultiFileChanges(
+    provider: provider,
+    branch: branch,
+    message: message,
+    changes: changes,
+  );
+}
 
+RepositoryTextFileChange? _singleTextChange(
+  List<RepositoryFileChange> changes,
+) {
+  final singleChange = changes.length == 1 ? changes.single : null;
+  return singleChange is RepositoryTextFileChange ? singleChange : null;
+}
+
+Future<RepositoryCommitResult> _writeSingleTextChange({
+  required TrackStateProviderAdapter provider,
+  required String branch,
+  required String message,
+  required RepositoryTextFileChange change,
+}) async {
+  final result = await provider.writeTextFile(
+    RepositoryWriteRequest(
+      path: change.path,
+      content: change.content,
+      message: message,
+      branch: branch,
+      expectedRevision: change.expectedRevision,
+    ),
+  );
+  return RepositoryCommitResult(
+    branch: result.branch,
+    message: message,
+    revision: result.revision,
+  );
+}
+
+Future<RepositoryCommitResult> _applyMultiFileChanges({
+  required TrackStateProviderAdapter provider,
+  required String branch,
+  required String message,
+  required List<RepositoryFileChange> changes,
+}) async {
   final mutator = switch (provider) {
     final RepositoryFileMutator supported => supported,
     _ => null,
@@ -1968,42 +2566,52 @@ Future<RepositoryCommitResult> _applyChangesSequentially({
 }) async {
   RepositoryCommitResult? lastResult;
   for (final change in changes) {
-    switch (change) {
-      case RepositoryTextFileChange():
-        lastResult = RepositoryCommitResult(
-          branch: branch,
-          message: message,
-          revision: (await provider.writeTextFile(
-            RepositoryWriteRequest(
-              path: change.path,
-              content: change.content,
-              message: message,
-              branch: branch,
-              expectedRevision: change.expectedRevision,
-            ),
-          )).revision,
-        );
-      case RepositoryBinaryFileChange():
-        // Binary changes still require the Git Data API; rethrow so the caller
-        // surfaces the original auth error rather than silently dropping data.
-        throw const TrackStateRepositoryException(
-          'Multi-file binary changes require Git Data API access.',
-        );
-      case RepositoryDeleteFileChange():
-        // Sequential delete via Contents API is not implemented yet.
-        throw const TrackStateRepositoryException(
-          'File deletion requires Git Data API access.',
-        );
-    }
+    lastResult = await _applyChangeSequentially(
+      provider: provider,
+      branch: branch,
+      message: message,
+      change: change,
+    );
   }
   return lastResult ??
-      RepositoryCommitResult(
-        branch: branch,
-        message: message,
-        revision: '',
-      );
+      RepositoryCommitResult(branch: branch, message: message, revision: '');
 }
 
+Future<RepositoryCommitResult> _applyChangeSequentially({
+  required TrackStateProviderAdapter provider,
+  required String branch,
+  required String message,
+  required RepositoryFileChange change,
+}) async {
+  if (change is RepositoryBinaryFileChange) {
+    // Binary changes still require the Git Data API; rethrow so the caller
+    // surfaces the original auth error rather than silently dropping data.
+    throw const TrackStateRepositoryException(
+      'Multi-file binary changes require Git Data API access.',
+    );
+  }
+  if (change is RepositoryDeleteFileChange) {
+    // Sequential delete via Contents API is not implemented yet.
+    throw const TrackStateRepositoryException(
+      'File deletion requires Git Data API access.',
+    );
+  }
+  final textChange = change as RepositoryTextFileChange;
+  final result = await provider.writeTextFile(
+    RepositoryWriteRequest(
+      path: textChange.path,
+      content: textChange.content,
+      message: message,
+      branch: branch,
+      expectedRevision: textChange.expectedRevision,
+    ),
+  );
+  return RepositoryCommitResult(
+    branch: branch,
+    message: message,
+    revision: result.revision,
+  );
+}
 Future<Set<String>> _blobPaths(
   TrackStateProviderAdapter provider,
   String ref,
@@ -2159,13 +2767,24 @@ IssueMutationResult<String?> _resolveResolutionForUpdate(
   TrackStateIssue issue,
   Object? value,
 ) {
-  if (value == null || value.toString().trim().isEmpty) {
+  if (_isEmptyResolutionValue(value)) {
     return const IssueMutationResult.success(
       operation: 'resolution',
       issueKey: '',
       value: null,
     );
   }
+  return _resolveRequiredResolution(project, issue, value);
+}
+
+bool _isEmptyResolutionValue(Object? value) =>
+    value == null || value.toString().trim().isEmpty;
+
+IssueMutationResult<String?> _resolveRequiredResolution(
+  ProjectConfig project,
+  TrackStateIssue issue,
+  Object? value,
+) {
   if (issue.status != IssueStatus.done) {
     return const IssueMutationResult.failure(
       operation: 'resolution',
@@ -2196,7 +2815,6 @@ IssueMutationResult<String?> _resolveResolutionForUpdate(
     value: definition.id,
   );
 }
-
 IssueMutationResult<String?> _resolveTransitionResolution({
   required TrackStateIssue issue,
   required String targetStatusId,
@@ -2371,113 +2989,176 @@ List<IssueLink> _repositoryRootLinks(
 
 Map<String, Object?> _parseFrontmatter(List<String> lines) {
   final result = <String, Object?>{};
-  String? pendingRootKey;
-  String? activeRootListKey;
-  String? activeMapKey;
-  String? pendingMapListKey;
+  final state = _FrontmatterParseState();
 
   for (final rawLine in lines) {
     if (rawLine.trim().isEmpty) {
       continue;
     }
     final indent = rawLine.length - rawLine.trimLeft().length;
-    final line = rawLine.trimRight();
-    final trimmed = line.trimLeft();
+    final trimmed = rawLine.trimRight().trimLeft();
     final listItem = RegExp(r'^-\s+(.+)$').firstMatch(trimmed);
     final keyValue = RegExp(r'^([A-Za-z0-9_-]+):\s*(.*)$').firstMatch(trimmed);
 
     if (indent == 0) {
-      pendingRootKey = null;
-      activeRootListKey = null;
-      activeMapKey = null;
-      pendingMapListKey = null;
-      if (keyValue == null) continue;
-      final key = keyValue.group(1)!;
-      final rawValue = keyValue.group(2)!.trim();
-      if (rawValue.isEmpty) {
-        pendingRootKey = key;
-        result[key] = null;
-      } else {
-        result[key] = _parseScalar(rawValue);
-      }
+      _applyRootFrontmatterLine(state, result, keyValue);
       continue;
     }
-
     if (indent == 2) {
-      if (pendingRootKey != null) {
-        if (listItem != null) {
-          final list = <Object?>[];
-          result[pendingRootKey] = list;
-          activeRootListKey = pendingRootKey;
-          pendingRootKey = null;
-          list.add(_parseScalar(listItem.group(1)!));
-          continue;
-        }
-        if (keyValue != null) {
-          final map = <String, Object?>{};
-          result[pendingRootKey] = map;
-          activeMapKey = pendingRootKey;
-          pendingRootKey = null;
-          final nestedKey = keyValue.group(1)!;
-          final nestedValue = keyValue.group(2)!.trim();
-          if (nestedValue.isEmpty) {
-            pendingMapListKey = nestedKey;
-            map[nestedKey] = null;
-          } else {
-            map[nestedKey] = _parseScalar(nestedValue);
-          }
-          continue;
-        }
-      }
-      if (activeRootListKey != null && listItem != null) {
-        (result[activeRootListKey] as List<Object?>).add(
-          _parseScalar(listItem.group(1)!),
-        );
-        continue;
-      }
-      if (activeMapKey != null && keyValue != null) {
-        final map = result[activeMapKey] as Map<String, Object?>;
-        final nestedKey = keyValue.group(1)!;
-        final nestedValue = keyValue.group(2)!.trim();
-        if (nestedValue.isEmpty) {
-          pendingMapListKey = nestedKey;
-          map[nestedKey] = null;
-        } else {
-          pendingMapListKey = null;
-          map[nestedKey] = _parseScalar(nestedValue);
-        }
-      }
+      _applyChildFrontmatterLine(state, result, listItem, keyValue);
+      continue;
     }
-
-    if (indent == 4 && activeMapKey != null && pendingMapListKey != null) {
-      final map = result[activeMapKey] as Map<String, Object?>;
-      if (listItem == null) continue;
-      final list = (map[pendingMapListKey] as List<Object?>?) ?? <Object?>[];
-      map[pendingMapListKey] = list;
-      list.add(_parseScalar(listItem.group(1)!));
+    if (indent == 4) {
+      _applyMapListFrontmatterLine(state, result, listItem);
     }
   }
 
   return result;
 }
 
+class _FrontmatterParseState {
+  String? pendingRootKey;
+  String? activeRootListKey;
+  String? activeMapKey;
+  String? pendingMapListKey;
+}
+
+void _applyRootFrontmatterLine(
+  _FrontmatterParseState state,
+  Map<String, Object?> result,
+  RegExpMatch? keyValue,
+) {
+  state.pendingRootKey = null;
+  state.activeRootListKey = null;
+  state.activeMapKey = null;
+  state.pendingMapListKey = null;
+  if (keyValue == null) return;
+  final key = keyValue.group(1)!;
+  final rawValue = keyValue.group(2)!.trim();
+  if (rawValue.isEmpty) {
+    state.pendingRootKey = key;
+    result[key] = null;
+  } else {
+    result[key] = _parseScalar(rawValue);
+  }
+}
+
+void _applyChildFrontmatterLine(
+  _FrontmatterParseState state,
+  Map<String, Object?> result,
+  RegExpMatch? listItem,
+  RegExpMatch? keyValue,
+) {
+  if (state.pendingRootKey != null &&
+      _beginNestedRootValue(state, result, listItem, keyValue)) {
+    return;
+  }
+  _appendActiveFrontmatterValue(state, result, listItem, keyValue);
+}
+
+bool _beginNestedRootValue(
+  _FrontmatterParseState state,
+  Map<String, Object?> result,
+  RegExpMatch? listItem,
+  RegExpMatch? keyValue,
+) {
+  final rootKey = state.pendingRootKey!;
+  if (listItem != null) {
+    final list = <Object?>[];
+    result[rootKey] = list;
+    state.activeRootListKey = rootKey;
+    state.pendingRootKey = null;
+    list.add(_parseScalar(listItem.group(1)!));
+    return true;
+  }
+  if (keyValue != null) {
+    final map = <String, Object?>{};
+    result[rootKey] = map;
+    state.activeMapKey = rootKey;
+    state.pendingRootKey = null;
+    _setNestedMapEntry(state, map, keyValue);
+    return true;
+  }
+  return false;
+}
+
+void _appendActiveFrontmatterValue(
+  _FrontmatterParseState state,
+  Map<String, Object?> result,
+  RegExpMatch? listItem,
+  RegExpMatch? keyValue,
+) {
+  if (_appendsActiveRootListValue(state, listItem)) {
+    (result[state.activeRootListKey] as List<Object?>).add(
+      _parseScalar(listItem!.group(1)!),
+    );
+    return;
+  }
+  if (_appendsActiveMapEntry(state, keyValue)) {
+    _setNestedMapEntry(
+      state,
+      result[state.activeMapKey] as Map<String, Object?>,
+      keyValue!,
+    );
+  }
+}
+
+bool _appendsActiveRootListValue(
+  _FrontmatterParseState state,
+  RegExpMatch? listItem,
+) => state.activeRootListKey != null && listItem != null;
+
+bool _appendsActiveMapEntry(
+  _FrontmatterParseState state,
+  RegExpMatch? keyValue,
+) => state.activeMapKey != null && keyValue != null;
+
+void _setNestedMapEntry(
+  _FrontmatterParseState state,
+  Map<String, Object?> map,
+  RegExpMatch keyValue,
+) {
+  final nestedKey = keyValue.group(1)!;
+  final nestedValue = keyValue.group(2)!.trim();
+  if (nestedValue.isEmpty) {
+    state.pendingMapListKey = nestedKey;
+    map[nestedKey] = null;
+  } else {
+    state.pendingMapListKey = null;
+    map[nestedKey] = _parseScalar(nestedValue);
+  }
+}
+
+void _applyMapListFrontmatterLine(
+  _FrontmatterParseState state,
+  Map<String, Object?> result,
+  RegExpMatch? listItem,
+) {
+  final mapKey = state.activeMapKey;
+  final mapListKey = state.pendingMapListKey;
+  if (!_isActiveMapListLine(mapKey, mapListKey, listItem)) {
+    return;
+  }
+  final map = result[mapKey!] as Map<String, Object?>;
+  final list = (map[mapListKey!] as List<Object?>?) ?? <Object?>[];
+  map[mapListKey] = list;
+  list.add(_parseScalar(listItem!.group(1)!));
+}
+
+bool _isActiveMapListLine(
+  String? mapKey,
+  String? mapListKey,
+  RegExpMatch? listItem,
+) => mapKey != null && mapListKey != null && listItem != null;
 Object? _parseScalar(String value) {
   final trimmed = value.trim();
   if (trimmed == 'null') return null;
   if (trimmed == 'true') return true;
   if (trimmed == 'false') return false;
-  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-      (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-    try {
-      return _normalizeStructuredValue(jsonDecode(trimmed));
-    } on FormatException {
-      return trimmed;
-    }
-  }
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.substring(1, trimmed.length - 1);
-  }
+  final structured = _tryParseStructuredValue(trimmed);
+  if (structured.$1) return structured.$2;
+  final unquoted = _tryUnquoteScalar(trimmed);
+  if (unquoted.$1) return unquoted.$2;
   final intValue = int.tryParse(trimmed);
   if (intValue != null) return intValue;
   final doubleValue = double.tryParse(trimmed);
@@ -2485,6 +3166,25 @@ Object? _parseScalar(String value) {
   return trimmed;
 }
 
+(bool, Object?) _tryParseStructuredValue(String trimmed) {
+  final looksStructured =
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'));
+  if (!looksStructured) return (false, null);
+  try {
+    return (true, _normalizeStructuredValue(jsonDecode(trimmed)));
+  } on FormatException {
+    return (true, trimmed);
+  }
+}
+
+(bool, Object?) _tryUnquoteScalar(String trimmed) {
+  final isQuoted =
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'"));
+  if (!isQuoted) return (false, null);
+  return (true, trimmed.substring(1, trimmed.length - 1));
+}
 String _buildIssueMarkdown({
   required String key,
   required String projectKey,

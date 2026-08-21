@@ -249,6 +249,10 @@ class ProjectSettingsValidationService {
         'The default locale "$defaultLocale" must remain in the supported locale list.',
       );
     }
+    _validateSupportedLocaleEntries(locales);
+  }
+
+  void _validateSupportedLocaleEntries(List<String> locales) {
     final seen = <String>{};
     for (final locale in locales) {
       if (!_localeCodePattern.hasMatch(locale)) {
@@ -344,38 +348,63 @@ class ProjectSettingsValidationService {
           'Workflow ID "$workflowId" is defined more than once.',
         );
       }
-      if (workflow.statusIds.isEmpty) {
+      final allowedStatusIds = _validateWorkflowStatuses(
+        workflowId,
+        workflow.statusIds,
+        statusIds,
+      );
+      _validateWorkflowTransitions(
+        workflowId,
+        workflow.transitions,
+        allowedStatusIds,
+      );
+    }
+  }
+
+  Set<String> _validateWorkflowStatuses(
+    String workflowId,
+    List<String> workflowStatusIds,
+    Set<String> statusIds,
+  ) {
+    if (workflowStatusIds.isEmpty) {
+      throw TrackStateProviderException(
+        'Workflow "$workflowId" must allow at least one status.',
+      );
+    }
+    final allowedStatusIds = <String>{};
+    for (final statusId in workflowStatusIds) {
+      if (!statusIds.contains(statusId)) {
         throw TrackStateProviderException(
-          'Workflow "$workflowId" must allow at least one status.',
+          'Workflow "$workflowId" references unknown status "$statusId".',
         );
       }
-      final allowedStatusIds = <String>{};
-      for (final statusId in workflow.statusIds) {
-        if (!statusIds.contains(statusId)) {
-          throw TrackStateProviderException(
-            'Workflow "$workflowId" references unknown status "$statusId".',
-          );
-        }
-        allowedStatusIds.add(statusId);
+      allowedStatusIds.add(statusId);
+    }
+    return allowedStatusIds;
+  }
+
+  void _validateWorkflowTransitions(
+    String workflowId,
+    List<TrackStateWorkflowTransition> transitions,
+    Set<String> allowedStatusIds,
+  ) {
+    final transitionIds = <String>{};
+    for (final transition in transitions) {
+      if (transition.id.trim().isEmpty || transition.name.trim().isEmpty) {
+        throw TrackStateProviderException(
+          'Workflow "$workflowId" contains a transition without an ID or name.',
+        );
       }
-      final transitionIds = <String>{};
-      for (final transition in workflow.transitions) {
-        if (transition.id.trim().isEmpty || transition.name.trim().isEmpty) {
-          throw TrackStateProviderException(
-            'Workflow "$workflowId" contains a transition without an ID or name.',
-          );
-        }
-        if (!transitionIds.add(transition.id)) {
-          throw TrackStateProviderException(
-            'Workflow "$workflowId" defines transition "${transition.id}" more than once.',
-          );
-        }
-        if (!allowedStatusIds.contains(transition.fromStatusId) ||
-            !allowedStatusIds.contains(transition.toStatusId)) {
-          throw TrackStateProviderException(
-            'Workflow "$workflowId" contains a transition that references a status outside the workflow.',
-          );
-        }
+      if (!transitionIds.add(transition.id)) {
+        throw TrackStateProviderException(
+          'Workflow "$workflowId" defines transition "${transition.id}" more than once.',
+        );
+      }
+      if (!allowedStatusIds.contains(transition.fromStatusId) ||
+          !allowedStatusIds.contains(transition.toStatusId)) {
+        throw TrackStateProviderException(
+          'Workflow "$workflowId" contains a transition that references a status outside the workflow.',
+        );
       }
     }
   }
@@ -402,17 +431,24 @@ class ProjectSettingsValidationService {
           'Issue type ID "${issueType.id}" is defined more than once.',
         );
       }
-      final workflowId = issueType.workflowId?.trim();
-      if (workflowId == null || workflowId.isEmpty) {
-        throw TrackStateProviderException(
-          'Issue type "${issueType.id}" must reference a workflow.',
-        );
-      }
-      if (!workflowIds.contains(workflowId)) {
-        throw TrackStateProviderException(
-          'Issue type "${issueType.id}" references unknown workflow "$workflowId".',
-        );
-      }
+      _validateIssueTypeWorkflowReference(issueType, workflowIds);
+    }
+  }
+
+  void _validateIssueTypeWorkflowReference(
+    TrackStateConfigEntry issueType,
+    Set<String> workflowIds,
+  ) {
+    final workflowId = issueType.workflowId?.trim();
+    if (workflowId == null || workflowId.isEmpty) {
+      throw TrackStateProviderException(
+        'Issue type "${issueType.id}" must reference a workflow.',
+      );
+    }
+    if (!workflowIds.contains(workflowId)) {
+      throw TrackStateProviderException(
+        'Issue type "${issueType.id}" references unknown workflow "$workflowId".',
+      );
     }
   }
 
@@ -441,48 +477,85 @@ class ProjectSettingsValidationService {
           'Field ID "$id" is defined more than once.',
         );
       }
-      if (reservedFieldIds.contains(id)) {
-        presentReservedIds.add(id);
-        final expectedType = reservedFieldTypes[id];
-        if (expectedType != null && field.type != expectedType) {
-          throw TrackStateProviderException(
-            'Reserved field "$id" must keep type "$expectedType".',
-          );
-        }
-        if (id == 'summary' && !field.required) {
-          throw const TrackStateProviderException(
-            'Reserved field "summary" must remain required.',
-          );
-        }
-      }
-      if (field.type == 'option' &&
-          field.options.isEmpty &&
-          !_allowsCatalogBackedOptions(id)) {
+      _validateReservedFieldDefinition(id, field, presentReservedIds);
+      _validateFieldOptions(id, field);
+      _validateFieldApplicability(
+        id,
+        field.applicableIssueTypeIds,
+        issueTypeIds,
+      );
+    }
+    _validateReservedFieldsPresent(presentReservedIds);
+  }
+
+  void _validateReservedFieldDefinition(
+    String id,
+    TrackStateFieldDefinition field,
+    Set<String> presentReservedIds,
+  ) {
+    if (!reservedFieldIds.contains(id)) {
+      return;
+    }
+    presentReservedIds.add(id);
+    final expectedType = reservedFieldTypes[id];
+    if (expectedType != null && field.type != expectedType) {
+      throw TrackStateProviderException(
+        'Reserved field "$id" must keep type "$expectedType".',
+      );
+    }
+    if (id == 'summary' && !field.required) {
+      throw const TrackStateProviderException(
+        'Reserved field "summary" must remain required.',
+      );
+    }
+  }
+
+  void _validateFieldOptions(String id, TrackStateFieldDefinition field) {
+    if (field.type == 'option' &&
+        field.options.isEmpty &&
+        !_allowsCatalogBackedOptions(id)) {
+      throw TrackStateProviderException(
+        'Field "$id" must define at least one option because it uses type "option".',
+      );
+    }
+    final optionIds = <String>{};
+    for (final option in field.options) {
+      _validateFieldOption(id, option, optionIds);
+    }
+  }
+
+  void _validateFieldOption(
+    String id,
+    TrackStateFieldOption option,
+    Set<String> optionIds,
+  ) {
+    if (option.id.trim().isEmpty || option.name.trim().isEmpty) {
+      throw TrackStateProviderException(
+        'Field "$id" contains an option without an ID or name.',
+      );
+    }
+    if (!optionIds.add(option.id)) {
+      throw TrackStateProviderException(
+        'Field "$id" defines option "${option.id}" more than once.',
+      );
+    }
+  }
+
+  void _validateFieldApplicability(
+    String id,
+    List<String> applicableIssueTypeIds,
+    Set<String> issueTypeIds,
+  ) {
+    for (final issueTypeId in applicableIssueTypeIds) {
+      if (!issueTypeIds.contains(issueTypeId)) {
         throw TrackStateProviderException(
-          'Field "$id" must define at least one option because it uses type "option".',
+          'Field "$id" references unknown issue type "$issueTypeId".',
         );
       }
-      final optionIds = <String>{};
-      for (final option in field.options) {
-        if (option.id.trim().isEmpty || option.name.trim().isEmpty) {
-          throw TrackStateProviderException(
-            'Field "$id" contains an option without an ID or name.',
-          );
-        }
-        if (!optionIds.add(option.id)) {
-          throw TrackStateProviderException(
-            'Field "$id" defines option "${option.id}" more than once.',
-          );
-        }
-      }
-      for (final issueTypeId in field.applicableIssueTypeIds) {
-        if (!issueTypeIds.contains(issueTypeId)) {
-          throw TrackStateProviderException(
-            'Field "$id" references unknown issue type "$issueTypeId".',
-          );
-        }
-      }
     }
+  }
+
+  void _validateReservedFieldsPresent(Set<String> presentReservedIds) {
     final missingReserved = reservedFieldIds.difference(presentReservedIds);
     if (missingReserved.isNotEmpty) {
       throw TrackStateProviderException(

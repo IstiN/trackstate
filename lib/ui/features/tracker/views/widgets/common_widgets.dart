@@ -128,7 +128,12 @@ class SurfaceCard extends StatelessWidget {
             ),
           ],
         ),
-        child: child,
+        // Transparent Material so ListTiles inside the card paint their
+        // background and ink splashes above the card decoration.
+        child: Material(
+          type: MaterialType.transparency,
+          child: child,
+        ),
       ),
     );
   }

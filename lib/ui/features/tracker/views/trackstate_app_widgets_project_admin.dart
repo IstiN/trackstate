@@ -160,20 +160,27 @@ class _ProjectSettingsAdminState extends State<_ProjectSettingsAdmin>
       title: initial == null ? l10n.addWorkflow : l10n.editWorkflow,
       child: _WorkflowEditor(initial: initial, statuses: statuses),
     );
-    if (edited == null || _draftSettings == null) {
+    _applyWorkflowEdit(edited, initial);
+  }
+
+  void _applyWorkflowEdit(
+    TrackStateWorkflowDefinition? edited,
+    TrackStateWorkflowDefinition? initial,
+  ) {
+    final current = _draftSettings;
+    if (edited == null || current == null) {
       return;
     }
-    final current = _draftSettings!;
-    final workflows = [...current.workflowDefinitions];
-    if (initial == null) {
-      workflows.add(edited);
-    } else {
-      final index = workflows.indexWhere((entry) => entry.id == initial.id);
-      if (index != -1) {
-        workflows[index] = edited;
-      }
-    }
-    _replaceDraft(current.copyWith(workflowDefinitions: workflows));
+    _replaceDraft(
+      current.copyWith(
+        workflowDefinitions: _upsertById(
+          current.workflowDefinitions,
+          edited,
+          initialId: initial?.id,
+          idOf: (entry) => entry.id,
+        ),
+      ),
+    );
   }
 
   Future<void> _editIssueType({
@@ -185,20 +192,45 @@ class _ProjectSettingsAdminState extends State<_ProjectSettingsAdmin>
       title: initial == null ? l10n.addIssueType : l10n.editIssueType,
       child: _IssueTypeEditor(initial: initial, workflows: workflows),
     );
-    if (edited == null || _draftSettings == null) {
+    _applyIssueTypeEdit(edited, initial);
+  }
+
+  void _applyIssueTypeEdit(
+    TrackStateConfigEntry? edited,
+    TrackStateConfigEntry? initial,
+  ) {
+    final current = _draftSettings;
+    if (edited == null || current == null) {
       return;
     }
-    final current = _draftSettings!;
-    final issueTypes = [...current.issueTypeDefinitions];
-    if (initial == null) {
-      issueTypes.add(edited);
-    } else {
-      final index = issueTypes.indexWhere((entry) => entry.id == initial.id);
-      if (index != -1) {
-        issueTypes[index] = edited;
-      }
+    _replaceDraft(
+      current.copyWith(
+        issueTypeDefinitions: _upsertById(
+          current.issueTypeDefinitions,
+          edited,
+          initialId: initial?.id,
+          idOf: (entry) => entry.id,
+        ),
+      ),
+    );
+  }
+
+  static List<T> _upsertById<T>(
+    List<T> entries,
+    T edited, {
+    required String? initialId,
+    required String Function(T entry) idOf,
+  }) {
+    final result = [...entries];
+    if (initialId == null) {
+      result.add(edited);
+      return result;
     }
-    _replaceDraft(current.copyWith(issueTypeDefinitions: issueTypes));
+    final index = result.indexWhere((entry) => idOf(entry) == initialId);
+    if (index != -1) {
+      result[index] = edited;
+    }
+    return result;
   }
 
   Future<void> _editField({
@@ -290,47 +322,56 @@ class _ProjectSettingsAdminState extends State<_ProjectSettingsAdmin>
     if (current == null) {
       return;
     }
-    final nextSupportedLocales = [
-      for (final value in current.effectiveSupportedLocales)
-        if (value != locale) value,
-    ];
-    _replaceDraft(
-      current.copyWith(
-        supportedLocales: nextSupportedLocales,
-        statusDefinitions: _removeConfigEntryLocale(
-          current.statusDefinitions,
-          locale,
-        ),
-        issueTypeDefinitions: _removeConfigEntryLocale(
-          current.issueTypeDefinitions,
-          locale,
-        ),
-        fieldDefinitions: _removeFieldLocale(current.fieldDefinitions, locale),
-        priorityDefinitions: _removeConfigEntryLocale(
-          current.priorityDefinitions,
-          locale,
-        ),
-        versionDefinitions: _removeConfigEntryLocale(
-          current.versionDefinitions,
-          locale,
-        ),
-        componentDefinitions: _removeConfigEntryLocale(
-          current.componentDefinitions,
-          locale,
-        ),
-        resolutionDefinitions: _removeConfigEntryLocale(
-          current.resolutionDefinitions,
-          locale,
-        ),
+    final remaining = _localesWithout(current.effectiveSupportedLocales, locale);
+    _replaceDraft(_settingsWithoutLocale(current, locale, remaining));
+    setState(() => _selectFallbackLocale(locale, remaining));
+  }
+
+  List<String> _localesWithout(List<String> locales, String locale) => [
+    for (final value in locales)
+      if (value != locale) value,
+  ];
+
+  ProjectSettingsCatalog _settingsWithoutLocale(
+    ProjectSettingsCatalog current,
+    String locale,
+    List<String> remaining,
+  ) {
+    return current.copyWith(
+      supportedLocales: remaining,
+      statusDefinitions: _removeConfigEntryLocale(
+        current.statusDefinitions,
+        locale,
+      ),
+      issueTypeDefinitions: _removeConfigEntryLocale(
+        current.issueTypeDefinitions,
+        locale,
+      ),
+      fieldDefinitions: _removeFieldLocale(current.fieldDefinitions, locale),
+      priorityDefinitions: _removeConfigEntryLocale(
+        current.priorityDefinitions,
+        locale,
+      ),
+      versionDefinitions: _removeConfigEntryLocale(
+        current.versionDefinitions,
+        locale,
+      ),
+      componentDefinitions: _removeConfigEntryLocale(
+        current.componentDefinitions,
+        locale,
+      ),
+      resolutionDefinitions: _removeConfigEntryLocale(
+        current.resolutionDefinitions,
+        locale,
       ),
     );
-    setState(() {
-      if (_selectedLocale == locale) {
-        _selectedLocale = nextSupportedLocales.isEmpty
-            ? null
-            : nextSupportedLocales.first;
-      }
-    });
+  }
+
+  void _selectFallbackLocale(String removedLocale, List<String> remaining) {
+    if (_selectedLocale != removedLocale) {
+      return;
+    }
+    _selectedLocale = remaining.isEmpty ? null : remaining.first;
   }
 
   void _setDefaultLocale(String locale) {
@@ -492,29 +533,38 @@ class _ProjectSettingsAdminState extends State<_ProjectSettingsAdmin>
           onAdd: canEdit ? () => _editWorkflow(l10n: l10n) : null,
         ),
         for (final workflow in settings.workflowDefinitions)
-          _SettingsCatalogListTile(
-            title: workflow.name,
-            subtitle:
-                '${l10n.catalogId}: ${workflow.id} • '
-                '${l10n.catalogStatuses}: ${workflow.statusIds.join(', ')} • '
-                '${l10n.catalogTransitions}: ${workflow.transitions.length}',
-            onEdit: canEdit
-                ? () => _editWorkflow(l10n: l10n, initial: workflow)
-                : null,
-            onDelete: canEdit
-                ? () => _replaceDraft(
-                    settings.copyWith(
-                      workflowDefinitions: [
-                        for (final entry in settings.workflowDefinitions)
-                          if (entry.id != workflow.id) entry,
-                      ],
-                    ),
-                  )
-                : null,
-            editLabel: '${l10n.editWorkflow} ${workflow.name}',
-            deleteLabel: '${l10n.deleteWorkflow} ${workflow.name}',
-          ),
+          _buildWorkflowTile(l10n, settings, canEdit, workflow),
       ],
+    );
+  }
+
+  Widget _buildWorkflowTile(
+    AppLocalizations l10n,
+    ProjectSettingsCatalog settings,
+    bool canEdit,
+    TrackStateWorkflowDefinition workflow,
+  ) {
+    return _SettingsCatalogListTile(
+      title: workflow.name,
+      subtitle:
+          '${l10n.catalogId}: ${workflow.id} • '
+          '${l10n.catalogStatuses}: ${workflow.statusIds.join(', ')} • '
+          '${l10n.catalogTransitions}: ${workflow.transitions.length}',
+      onEdit: canEdit
+          ? () => _editWorkflow(l10n: l10n, initial: workflow)
+          : null,
+      onDelete: canEdit
+          ? () => _replaceDraft(
+              settings.copyWith(
+                workflowDefinitions: [
+                  for (final entry in settings.workflowDefinitions)
+                    if (entry.id != workflow.id) entry,
+                ],
+              ),
+            )
+          : null,
+      editLabel: '${l10n.editWorkflow} ${workflow.name}',
+      deleteLabel: '${l10n.deleteWorkflow} ${workflow.name}',
     );
   }
 
@@ -533,31 +583,45 @@ class _ProjectSettingsAdminState extends State<_ProjectSettingsAdmin>
           onAdd: canEdit ? () => _editIssueType(l10n: l10n) : null,
         ),
         for (final issueType in settings.issueTypeDefinitions)
-          _SettingsCatalogListTile(
-            title: issueType.name,
-            subtitle:
-                '${l10n.catalogId}: ${issueType.id}'
-                '${issueType.workflowId == null ? '' : ' • ${l10n.catalogWorkflow}: ${issueType.workflowId}'}'
-                '${issueType.hierarchyLevel == null ? '' : ' • ${l10n.catalogHierarchyLevel}: ${issueType.hierarchyLevel}'}',
-            onEdit: canEdit
-                ? () => _editIssueType(l10n: l10n, initial: issueType)
-                : null,
-            onDelete: canEdit
-                ? () => _replaceDraft(
-                    settings.copyWith(
-                      issueTypeDefinitions: [
-                        for (final entry in settings.issueTypeDefinitions)
-                          if (entry.id != issueType.id) entry,
-                      ],
-                    ),
-                  )
-                : null,
-            editLabel: '${l10n.editIssueType} ${issueType.name}',
-            deleteLabel: '${l10n.deleteIssueType} ${issueType.name}',
-          ),
+          _buildIssueTypeTile(l10n, settings, canEdit, issueType),
       ],
     );
   }
+
+  Widget _buildIssueTypeTile(
+    AppLocalizations l10n,
+    ProjectSettingsCatalog settings,
+    bool canEdit,
+    TrackStateConfigEntry issueType,
+  ) {
+    return _SettingsCatalogListTile(
+      title: issueType.name,
+      subtitle: _issueTypeTileSubtitle(l10n, issueType),
+      onEdit: canEdit
+          ? () => _editIssueType(l10n: l10n, initial: issueType)
+          : null,
+      onDelete: canEdit
+          ? () => _replaceDraft(
+              settings.copyWith(
+                issueTypeDefinitions: [
+                  for (final entry in settings.issueTypeDefinitions)
+                    if (entry.id != issueType.id) entry,
+                ],
+              ),
+            )
+          : null,
+      editLabel: '${l10n.editIssueType} ${issueType.name}',
+      deleteLabel: '${l10n.deleteIssueType} ${issueType.name}',
+    );
+  }
+
+  String _issueTypeTileSubtitle(
+    AppLocalizations l10n,
+    TrackStateConfigEntry issueType,
+  ) =>
+      '${l10n.catalogId}: ${issueType.id}'
+      '${issueType.workflowId == null ? '' : ' • ${l10n.catalogWorkflow}: ${issueType.workflowId}'}'
+      '${issueType.hierarchyLevel == null ? '' : ' • ${l10n.catalogHierarchyLevel}: ${issueType.hierarchyLevel}'}';
 
   Widget _buildFieldTab(
     AppLocalizations l10n,
@@ -2393,21 +2457,31 @@ class _WorkflowTransitionEditorRowState
     );
   }
 
+  List<DropdownMenuItem<String>> _statusItems() {
+    final statuses = widget.statuses;
+    if (statuses.isEmpty) {
+      return const [DropdownMenuItem(value: 'todo', child: Text('todo'))];
+    }
+    return [
+      for (final status in statuses)
+        DropdownMenuItem(value: status.id, child: Text(status.name)),
+    ];
+  }
+
+  void _syncStatusSelection(List<DropdownMenuItem<String>> items) {
+    if (!items.any((item) => item.value == _fromStatusId)) {
+      _fromStatusId = items.first.value!;
+    }
+    if (!items.any((item) => item.value == _toStatusId)) {
+      _toStatusId = items.first.value!;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
-    final statusItems = widget.statuses.isEmpty
-        ? const [DropdownMenuItem(value: 'todo', child: Text('todo'))]
-        : [
-            for (final status in widget.statuses)
-              DropdownMenuItem(value: status.id, child: Text(status.name)),
-          ];
-    if (!statusItems.any((item) => item.value == _fromStatusId)) {
-      _fromStatusId = statusItems.first.value!;
-    }
-    if (!statusItems.any((item) => item.value == _toStatusId)) {
-      _toStatusId = statusItems.first.value!;
-    }
+    final statusItems = _statusItems();
+    _syncStatusSelection(statusItems);
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
       child: Padding(

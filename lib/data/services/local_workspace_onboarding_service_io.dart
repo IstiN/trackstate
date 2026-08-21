@@ -20,6 +20,28 @@ class LocalGitWorkspaceOnboardingService
   @override
   Future<LocalWorkspaceInspection> inspectFolder(String folderPath) async {
     final normalizedPath = normalizeLocalPath(folderPath);
+    final preflight = await _inspectPreflight(normalizedPath);
+    if (preflight != null) {
+      return preflight;
+    }
+    final directory = Directory(normalizedPath);
+    final repositoryTopLevel = await _tryGitString(normalizedPath, [
+      'rev-parse',
+      '--show-toplevel',
+    ]);
+    if (repositoryTopLevel == null) {
+      return _inspectNonRepositoryFolder(normalizedPath, directory);
+    }
+    return _inspectRepositoryFolder(
+      normalizedPath: normalizedPath,
+      directory: directory,
+      repositoryTopLevel: repositoryTopLevel,
+    );
+  }
+
+  Future<LocalWorkspaceInspection?> _inspectPreflight(
+    String normalizedPath,
+  ) async {
     if (normalizedPath.isEmpty) {
       return const LocalWorkspaceInspection(
         folderPath: '',
@@ -29,10 +51,8 @@ class LocalGitWorkspaceOnboardingService
         suggestedWriteBranch: _defaultBranchName,
       );
     }
-
     final directory = Directory(normalizedPath);
-    final exists = await directory.exists();
-    if (!exists) {
+    if (!await directory.exists()) {
       return LocalWorkspaceInspection(
         folderPath: normalizedPath,
         state: LocalWorkspaceInspectionState.blocked,
@@ -41,7 +61,6 @@ class LocalGitWorkspaceOnboardingService
         suggestedWriteBranch: _defaultBranchName,
       );
     }
-
     if (!await _canReadDirectory(directory)) {
       return LocalWorkspaceInspection(
         folderPath: normalizedPath,
@@ -52,50 +71,53 @@ class LocalGitWorkspaceOnboardingService
         suggestedWriteBranch: _defaultBranchName,
       );
     }
+    return null;
+  }
 
-    final repositoryTopLevel = await _tryGitString(normalizedPath, [
-      'rev-parse',
-      '--show-toplevel',
-    ]);
+  Future<LocalWorkspaceInspection> _inspectNonRepositoryFolder(
+    String normalizedPath,
+    Directory directory,
+  ) async {
     final suggestedWorkspaceName = _defaultWorkspaceName(normalizedPath);
-
-    if (repositoryTopLevel == null) {
-      final entries = await _listDirectoryEntries(directory);
-      if (entries.isEmpty) {
-        return LocalWorkspaceInspection(
-          folderPath: normalizedPath,
-          state: LocalWorkspaceInspectionState.readyToInitialize,
-          message:
-              'This folder is empty. TrackState can initialize Git and create the starter workspace here.',
-          suggestedWorkspaceName: suggestedWorkspaceName,
-          suggestedWriteBranch: _defaultBranchName,
-          needsGitInitialization: true,
-        );
-      }
-      final hasTrackStateArtifacts = await _containsTrackStateArtifacts(
-        directory,
-      );
-      if (hasTrackStateArtifacts) {
-        return LocalWorkspaceInspection(
-          folderPath: normalizedPath,
-          state: LocalWorkspaceInspectionState.blocked,
-          message:
-              'TrackState files already exist here, but Git is not initialized for this folder yet. Clean up the partial setup or choose a different folder before onboarding.',
-          suggestedWorkspaceName: suggestedWorkspaceName,
-          suggestedWriteBranch: _defaultBranchName,
-        );
-      }
+    final entries = await _listDirectoryEntries(directory);
+    if (entries.isEmpty) {
       return LocalWorkspaceInspection(
         folderPath: normalizedPath,
-        state: LocalWorkspaceInspectionState.blocked,
+        state: LocalWorkspaceInspectionState.readyToInitialize,
         message:
-            'This folder is not a Git repository and is not empty. Choose an existing Git repository or an empty folder to initialize TrackState.',
+            'This folder is empty. TrackState can initialize Git and create the starter workspace here.',
         suggestedWorkspaceName: suggestedWorkspaceName,
         suggestedWriteBranch: _defaultBranchName,
         needsGitInitialization: true,
       );
     }
+    if (await _containsTrackStateArtifacts(directory)) {
+      return LocalWorkspaceInspection(
+        folderPath: normalizedPath,
+        state: LocalWorkspaceInspectionState.blocked,
+        message:
+            'TrackState files already exist here, but Git is not initialized for this folder yet. Clean up the partial setup or choose a different folder before onboarding.',
+        suggestedWorkspaceName: suggestedWorkspaceName,
+        suggestedWriteBranch: _defaultBranchName,
+      );
+    }
+    return LocalWorkspaceInspection(
+      folderPath: normalizedPath,
+      state: LocalWorkspaceInspectionState.blocked,
+      message:
+          'This folder is not a Git repository and is not empty. Choose an existing Git repository or an empty folder to initialize TrackState.',
+      suggestedWorkspaceName: suggestedWorkspaceName,
+      suggestedWriteBranch: _defaultBranchName,
+      needsGitInitialization: true,
+    );
+  }
 
+  Future<LocalWorkspaceInspection> _inspectRepositoryFolder({
+    required String normalizedPath,
+    required Directory directory,
+    required String repositoryTopLevel,
+  }) async {
+    final suggestedWorkspaceName = _defaultWorkspaceName(normalizedPath);
     final normalizedTopLevel = normalizeLocalPath(repositoryTopLevel);
     if (!await _pathsReferToSameLocation(normalizedTopLevel, normalizedPath)) {
       return LocalWorkspaceInspection(
@@ -138,33 +160,61 @@ class LocalGitWorkspaceOnboardingService
         : detectedWriteBranch;
 
     if (!hasCommit) {
-      final hasTrackStateArtifacts = await _containsTrackStateArtifacts(
-        directory,
+      return _inspectRepositoryWithoutCommit(
+        normalizedPath: normalizedPath,
+        directory: directory,
+        suggestedWorkspaceName: suggestedWorkspaceName,
+        suggestedWriteBranch: suggestedWriteBranch,
+        detectedWriteBranch: detectedWriteBranch,
       );
-      if (hasTrackStateArtifacts) {
-        return LocalWorkspaceInspection(
-          folderPath: normalizedPath,
-          state: LocalWorkspaceInspectionState.blocked,
-          message:
-              'TrackState files already exist here, but the repository does not have a usable committed scaffold yet. Clean up the partial setup or choose a different folder.',
-          suggestedWorkspaceName: suggestedWorkspaceName,
-          suggestedWriteBranch: suggestedWriteBranch,
-          detectedWriteBranch: detectedWriteBranch,
-          hasGitRepository: true,
-        );
-      }
+    }
+    return _inspectCommittedRepository(
+      normalizedPath: normalizedPath,
+      directory: directory,
+      suggestedWorkspaceName: suggestedWorkspaceName,
+      suggestedWriteBranch: suggestedWriteBranch,
+      detectedWriteBranch: detectedWriteBranch,
+    );
+  }
+
+  Future<LocalWorkspaceInspection> _inspectRepositoryWithoutCommit({
+    required String normalizedPath,
+    required Directory directory,
+    required String suggestedWorkspaceName,
+    required String suggestedWriteBranch,
+    required String? detectedWriteBranch,
+  }) async {
+    if (await _containsTrackStateArtifacts(directory)) {
       return LocalWorkspaceInspection(
         folderPath: normalizedPath,
-        state: LocalWorkspaceInspectionState.readyToInitialize,
+        state: LocalWorkspaceInspectionState.blocked,
         message:
-            'This Git repository does not have an initial commit yet. Initialize TrackState here to create the starter scaffold and first commit.',
+            'TrackState files already exist here, but the repository does not have a usable committed scaffold yet. Clean up the partial setup or choose a different folder.',
         suggestedWorkspaceName: suggestedWorkspaceName,
         suggestedWriteBranch: suggestedWriteBranch,
         detectedWriteBranch: detectedWriteBranch,
         hasGitRepository: true,
       );
     }
+    return LocalWorkspaceInspection(
+      folderPath: normalizedPath,
+      state: LocalWorkspaceInspectionState.readyToInitialize,
+      message:
+          'This Git repository does not have an initial commit yet. Initialize TrackState here to create the starter scaffold and first commit.',
+      suggestedWorkspaceName: suggestedWorkspaceName,
+      suggestedWriteBranch: suggestedWriteBranch,
+      detectedWriteBranch: detectedWriteBranch,
+      hasGitRepository: true,
+    );
+  }
 
+  Future<LocalWorkspaceInspection> _inspectCommittedRepository({
+    required String normalizedPath,
+    required Directory directory,
+    required String suggestedWorkspaceName,
+    required String suggestedWriteBranch,
+    required String? detectedWriteBranch,
+  }) async {
     if (detectedWriteBranch == null || detectedWriteBranch.isEmpty) {
       return LocalWorkspaceInspection(
         folderPath: normalizedPath,
@@ -177,10 +227,7 @@ class LocalGitWorkspaceOnboardingService
       );
     }
 
-    final hasTrackStateArtifacts = await _containsTrackStateArtifacts(
-      directory,
-    );
-    if (!hasTrackStateArtifacts) {
+    if (!await _containsTrackStateArtifacts(directory)) {
       return LocalWorkspaceInspection(
         folderPath: normalizedPath,
         state: LocalWorkspaceInspectionState.readyToOpen,
@@ -515,14 +562,18 @@ TrackState initialized this workspace successfully. Start by editing this issue 
     required String stderr,
   }) {
     final trimmedError = stderr.trim();
-    if (trimmedError.contains('Author identity unknown') ||
-        trimmedError.contains('unable to auto-detect email address')) {
+    if (_isGitAuthorIdentityError(trimmedError)) {
       return 'TrackState could not $operation because Git author details are not configured for this repository. Set user.name and user.email, then try again.';
     }
     if (trimmedError.isEmpty) {
       return 'TrackState could not $operation.';
     }
     return 'TrackState could not $operation. $trimmedError';
+  }
+
+  static bool _isGitAuthorIdentityError(String trimmedError) {
+    return trimmedError.contains('Author identity unknown') ||
+        trimmedError.contains('unable to auto-detect email address');
   }
 }
 

@@ -30,6 +30,67 @@ class _CreateIssueOverlay extends StatelessWidget {
   }
 }
 
+List<String> _labelTokens(Iterable<String> fragments) => [
+  for (final fragment in fragments)
+    if (fragment.trim().isNotEmpty) fragment.trim(),
+];
+
+bool _isNoOpLabelPlan(List<String> labels, String remainderText, String entry) =>
+    labels.isEmpty && remainderText == entry;
+
+/// Parses a label token entry into the labels to commit and the text that
+/// stays in the field. Returns null when the entry yields no state change.
+({List<String> labels, String remainderText})? _labelCommitPlan(
+  String entry, {
+  required bool commitRemainder,
+}) {
+  if (entry.trim().isEmpty) {
+    return null;
+  }
+  final fragments = entry.split(',');
+  final remainderText = commitRemainder ? '' : fragments.removeLast().trim();
+  final labels = _labelTokens([
+    ...fragments,
+    if (commitRemainder) remainderText,
+  ]);
+  if (_isNoOpLabelPlan(labels, remainderText, entry)) {
+    return null;
+  }
+  return (labels: labels, remainderText: remainderText);
+}
+
+void _applyCommittedLabels(List<String> labels, List<String> newLabels) {
+  for (final label in newLabels) {
+    if (!labels.contains(label)) {
+      labels.add(label);
+    }
+  }
+}
+
+List<DropdownMenuItem<String>> _configIdMenuItems(
+  Iterable<TrackStateConfigEntry> options,
+  String Function(TrackStateConfigEntry option) labelOf,
+) => [
+  for (final option in options)
+    DropdownMenuItem<String>(
+      value: option.id,
+      child: Text(labelOf(option), overflow: TextOverflow.ellipsis),
+    ),
+];
+
+List<DropdownMenuItem<String>> _issueKeyMenuItems(
+  Iterable<TrackStateIssue> options,
+) => [
+  for (final option in options)
+    DropdownMenuItem<String>(
+      value: option.key,
+      child: Text(
+        '${option.key} · ${option.summary}',
+        overflow: TextOverflow.ellipsis,
+      ),
+    ),
+];
+
 class _CreateIssueDialogState extends State<_CreateIssueDialog> {
   late final TextEditingController _summaryController;
   late final TextEditingController _descriptionController;
@@ -145,46 +206,27 @@ class _CreateIssueDialogState extends State<_CreateIssueDialog> {
   }
 
   void _commitLabels({bool commitRemainder = false}) {
-    final currentValue = _labelEntryController.text;
-    if (currentValue.trim().isEmpty) {
-      return;
-    }
-    final fragments = currentValue.split(',');
-    final remainder = commitRemainder ? '' : fragments.removeLast().trim();
-    final newLabels = [
-      for (final fragment in fragments)
-        if (fragment.trim().isNotEmpty) fragment.trim(),
-      if (commitRemainder && remainder.isNotEmpty) remainder,
-    ];
-    if (newLabels.isEmpty && remainder == _labelEntryController.text) {
+    final plan = _labelCommitPlan(
+      _labelEntryController.text,
+      commitRemainder: commitRemainder,
+    );
+    if (plan == null) {
       return;
     }
     setState(() {
-      for (final label in newLabels) {
-        if (!_labels.contains(label)) {
-          _labels.add(label);
-        }
-      }
+      _applyCommittedLabels(_labels, plan.labels);
       _labelEntryController.value = TextEditingValue(
-        text: commitRemainder ? '' : remainder,
-        selection: TextSelection.collapsed(
-          offset: commitRemainder ? 0 : remainder.length,
-        ),
+        text: plan.remainderText,
+        selection: TextSelection.collapsed(offset: plan.remainderText.length),
       );
     });
   }
 
-  Future<void> _submitCreateIssue() async {
-    setState(() {
-      _didAttemptSubmit = true;
-    });
-    _commitLabels(commitRemainder: true);
-    if (_summaryController.text.trim().isEmpty) {
-      return;
-    }
-    if (_isSubtaskType && _selectedParentKey == null) {
-      return;
-    }
+  bool get _hasCreateIssueSubmissionError =>
+      _summaryController.text.trim().isEmpty ||
+      (_isSubtaskType && _selectedParentKey == null);
+
+  Map<String, String> _createIssueCustomFields() {
     final customFields = <String, String>{};
     for (final field in _createIssueFieldDefinitions(
       widget.viewModel.project,
@@ -195,17 +237,42 @@ class _CreateIssueDialogState extends State<_CreateIssueDialog> {
       }
       customFields[field.id] = value;
     }
+    return customFields;
+  }
+
+  String? _resolvedCreateEpicKey() {
+    if (_isEpicType) {
+      return null;
+    }
+    if (_isSubtaskType) {
+      return _derivedEpicKey();
+    }
+    return _selectedEpicKey;
+  }
+
+  ({String? parentKey, String? epicKey}) _createIssueHierarchy() => (
+    parentKey: _isSubtaskType ? _selectedParentKey : null,
+    epicKey: _resolvedCreateEpicKey(),
+  );
+
+  Future<void> _submitCreateIssue() async {
+    setState(() {
+      _didAttemptSubmit = true;
+    });
+    _commitLabels(commitRemainder: true);
+    if (_hasCreateIssueSubmissionError) {
+      return;
+    }
+    final hierarchy = _createIssueHierarchy();
     final success = await widget.viewModel.createIssue(
       summary: _summaryController.text,
       description: _descriptionController.text,
-      customFields: customFields,
+      customFields: _createIssueCustomFields(),
       issueTypeId: _selectedIssueTypeId,
       priorityId: _selectedPriorityId,
       assignee: _assigneeController.text.trim(),
-      parentKey: _isSubtaskType ? _selectedParentKey : null,
-      epicKey: _isEpicType
-          ? null
-          : (_isSubtaskType ? _derivedEpicKey() : _selectedEpicKey),
+      parentKey: hierarchy.parentKey,
+      epicKey: hierarchy.epicKey,
       labels: _labels,
       returnSection: widget.prefill.originSection,
     );
@@ -218,360 +285,369 @@ class _CreateIssueDialogState extends State<_CreateIssueDialog> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
+    _syncCreateFieldControllers(
+      _customFieldControllers,
+      _createIssueFieldDefinitions(widget.viewModel.project),
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) => _createIssueDialogFrame(
+        constraints,
+        ListenableBuilder(
+          listenable: widget.viewModel,
+          builder: (context, _) => _createIssueDialogContent(l10n),
+        ),
+      ),
+    );
+  }
+
+  Widget _createIssueDialogFrame(BoxConstraints constraints, Widget child) {
+    final isCompact = constraints.maxWidth < 980;
+    final insetPadding = isCompact
+        ? EdgeInsets.zero
+        : const EdgeInsets.only(left: 24, top: 24, right: 0, bottom: 24);
+    final availableWidth = math.max(
+      0.0,
+      constraints.maxWidth - insetPadding.horizontal,
+    );
+    final availableHeight = math.max(
+      0.0,
+      constraints.maxHeight - insetPadding.vertical,
+    );
+    final surfaceWidth = isCompact
+        ? availableWidth
+        : math.min(620.0, availableWidth);
+    return Dialog(
+      alignment: isCompact ? Alignment.topCenter : Alignment.centerRight,
+      insetPadding: insetPadding,
+      child: SizedBox(
+        width: surfaceWidth,
+        height: availableHeight,
+        child: child,
+      ),
+    );
+  }
+
+  Widget _createIssueDialogContent(AppLocalizations l10n) {
+    final hasBlockedWriteAccess = widget.viewModel.hasBlockedWriteAccess;
+    final canEditFields = !hasBlockedWriteAccess && !widget.viewModel.isSaving;
+    final createContent = hasBlockedWriteAccess
+        ? _createIssueBlockedAccessContent(l10n)
+        : _createIssueFormContent(l10n, canEditFields: canEditFields);
+    return SurfaceCard(
+      semanticLabel: l10n.createIssue,
+      explicitChildNodes: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: createContent),
+          const SizedBox(height: 12),
+          _createIssueActions(
+            l10n,
+            canSubmit: canEditFields,
+            hasBlockedWriteAccess: hasBlockedWriteAccess,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _createIssueBlockedAccessContent(AppLocalizations l10n) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      _SectionTitle(l10n.createIssue),
+      const SizedBox(height: 12),
+      AccessCallout(
+        semanticLabel: l10n.createIssue,
+        title: _repositoryAccessTitle(l10n, widget.viewModel),
+        message: _repositoryAccessMessage(l10n, widget.viewModel),
+        detailMessage: _repositoryAccessCapabilitySummary(
+          l10n,
+          widget.viewModel,
+        ),
+        primaryActionLabel: l10n.openSettings,
+        onPrimaryAction: () {
+          widget.onDismiss();
+          widget.viewModel.selectSection(TrackerSection.settings);
+        },
+      ),
+    ],
+  );
+
+  Widget _createIssueFormContent(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _SectionTitle(l10n.createIssue),
+          const SizedBox(height: 12),
+          ..._createIssuePrimaryFields(l10n, canEditFields: canEditFields),
+          ..._createIssueEpicSection(l10n, canEditFields: canEditFields),
+          ..._createIssueSubtaskSection(l10n, canEditFields: canEditFields),
+          ..._createIssueCollaboratorFields(
+            l10n,
+            canEditFields: canEditFields,
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _createIssuePrimaryFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
     final project = widget.viewModel.project;
     final metadataLocale = _projectMetadataLocale(context, project);
-    final summaryLabel = _projectFieldLabel(
-      project,
-      'summary',
-      fallback: 'Summary',
-      locale: metadataLocale,
-    );
-    final issueTypeLabel = _projectFieldLabel(
-      project,
-      'issueType',
-      fallback: l10n.issueType,
-      locale: metadataLocale,
-    );
-    final priorityLabel = _projectFieldLabel(
-      project,
-      'priority',
-      fallback: l10n.priority,
-      locale: metadataLocale,
-    );
-    final assigneeLabel = _projectFieldLabel(
-      project,
-      'assignee',
-      fallback: l10n.assignee,
-      locale: metadataLocale,
-    );
-    final labelsLabel = _projectFieldLabel(
-      project,
-      'labels',
-      fallback: l10n.labels,
-      locale: metadataLocale,
-    );
-    final parentLabel = _projectFieldLabel(
-      project,
-      'parent',
-      fallback: l10n.parent,
-      locale: metadataLocale,
-    );
-    final epicLabel = _projectFieldLabel(
-      project,
-      'epic',
-      fallback: l10n.epic,
-      locale: metadataLocale,
-    );
-    final createFields = _createIssueFieldDefinitions(project);
-    _syncCreateFieldControllers(_customFieldControllers, createFields);
     final issueTypeOptions = project == null
         ? const <TrackStateConfigEntry>[]
         : _supportedCreateIssueTypes(project);
     final priorityOptions =
         project?.priorityDefinitions ?? const <TrackStateConfigEntry>[];
-    final epicOptions = _epicOptions(widget.viewModel);
-    final parentOptions = _parentOptions(widget.viewModel);
     final defaultStatus = project == null
         ? null
         : _defaultCreateStatus(project);
+    return [
+      _DropdownCreateField(
+        label: _projectFieldLabel(
+          project,
+          'issueType',
+          fallback: l10n.issueType,
+          locale: metadataLocale,
+        ),
+        value: _selectedIssueTypeId,
+        enabled: canEditFields,
+        items: _configIdMenuItems(issueTypeOptions, (option) {
+          return project?.issueTypeLabel(option.id, locale: metadataLocale) ??
+              option.name;
+        }),
+        onChanged: _applyIssueType,
+      ),
+      const SizedBox(height: 12),
+      _buildWebCompatibleTextField(
+        controller: _summaryController,
+        label: _projectFieldLabel(
+          project,
+          'summary',
+          fallback: 'Summary',
+          locale: metadataLocale,
+        ),
+        enabled: canEditFields,
+        errorText:
+            _didAttemptSubmit && _summaryController.text.trim().isEmpty
+                ? l10n.summaryRequired
+                : null,
+      ),
+      const SizedBox(height: 12),
+      _buildWebCompatibleTextField(
+        controller: _descriptionController,
+        label: l10n.description,
+        enabled: canEditFields,
+        minLines: 3,
+        maxLines: null,
+        alignLabelWithHint: true,
+      ),
+      const SizedBox(height: 12),
+      _DropdownCreateField(
+        label: _projectFieldLabel(
+          project,
+          'priority',
+          fallback: l10n.priority,
+          locale: metadataLocale,
+        ),
+        value: _selectedPriorityId,
+        enabled: canEditFields,
+        items: _configIdMenuItems(priorityOptions, (option) {
+          return project?.priorityLabel(option.id, locale: metadataLocale) ??
+              option.name;
+        }),
+        onChanged: (value) {
+          if (value == null) {
+            return;
+          }
+          setState(() {
+            _selectedPriorityId = value;
+          });
+        },
+      ),
+      const SizedBox(height: 12),
+      _ReadOnlyCreateField(
+        label: l10n.initialStatus,
+        value:
+            (defaultStatus == null
+                ? null
+                : project?.statusLabel(defaultStatus.id, locale: metadataLocale)) ??
+            l10n.toDo,
+      ),
+    ];
+  }
+
+  List<Widget> _createIssueEpicSection(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    if (_isEpicType || _isSubtaskType) {
+      return const [];
+    }
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    return [
+      const SizedBox(height: 12),
+      _DropdownCreateField(
+        label: _projectFieldLabel(
+          project,
+          'epic',
+          fallback: l10n.epic,
+          locale: metadataLocale,
+        ),
+        value: _selectedEpicKey,
+        enabled: canEditFields,
+        hintText: l10n.optional,
+        items: _issueKeyMenuItems(_epicOptions(widget.viewModel)),
+        onChanged: (value) {
+          setState(() {
+            _selectedEpicKey = value;
+          });
+        },
+      ),
+    ];
+  }
+
+  List<Widget> _createIssueSubtaskSection(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    if (!_isSubtaskType) {
+      return const [];
+    }
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    final parentOptions = _parentOptions(widget.viewModel);
     final derivedEpic = _issueByKey(_derivedEpicKey());
+    return [
+      const SizedBox(height: 12),
+      _DropdownCreateField(
+        label: _projectFieldLabel(
+          project,
+          'parent',
+          fallback: l10n.parent,
+          locale: metadataLocale,
+        ),
+        value: _selectedParentKey,
+        enabled: canEditFields,
+        hintText: parentOptions.isEmpty ? l10n.noEligibleParents : null,
+        errorText:
+            _didAttemptSubmit && _selectedParentKey == null
+                ? l10n.subTaskParentRequired
+                : null,
+        items: _issueKeyMenuItems(parentOptions),
+        onChanged: parentOptions.isEmpty
+            ? null
+            : (value) {
+                setState(() {
+                  _selectedParentKey = value;
+                });
+              },
+      ),
+      const SizedBox(height: 12),
+      _ReadOnlyCreateField(
+        label: _projectFieldLabel(
+          project,
+          'epic',
+          fallback: l10n.epic,
+          locale: metadataLocale,
+        ),
+        value: derivedEpic == null
+            ? l10n.derivedFromParent
+            : '${derivedEpic.key} · ${derivedEpic.summary}',
+        helperText: l10n.epicDerivedFromParent,
+      ),
+    ];
+  }
+
+  List<Widget> _createIssueCollaboratorFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
     final collaboratorSuggestions =
         _CreateIssueCollaboratorOptions.fromViewModel(widget.viewModel).values;
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isCompact = constraints.maxWidth < 980;
-        final insetPadding = isCompact
-            ? EdgeInsets.zero
-            : const EdgeInsets.only(left: 24, top: 24, right: 0, bottom: 24);
-        final availableWidth = math.max(
-          0.0,
-          constraints.maxWidth - insetPadding.horizontal,
-        );
-        final availableHeight = math.max(
-          0.0,
-          constraints.maxHeight - insetPadding.vertical,
-        );
-        final surfaceWidth = isCompact
-            ? availableWidth
-            : math.min(620.0, availableWidth);
+    final createFields = _createIssueFieldDefinitions(project);
+    return [
+      const SizedBox(height: 12),
+      _buildAssigneeField(
+        controller: _assigneeController,
+        label: _projectFieldLabel(
+          project,
+          'assignee',
+          fallback: l10n.assignee,
+          locale: metadataLocale,
+        ),
+        enabled: canEditFields,
+        collaboratorSuggestions: collaboratorSuggestions,
+      ),
+      const SizedBox(height: 12),
+      _LabelTokenField(
+        label: _projectFieldLabel(
+          project,
+          'labels',
+          fallback: l10n.labels,
+          locale: metadataLocale,
+        ),
+        controller: _labelEntryController,
+        labels: _labels,
+        enabled: canEditFields,
+        helperText: l10n.labelsTokenHelper,
+        onChanged: (_) => _commitLabels(),
+        onSubmitted: (_) => _commitLabels(commitRemainder: true),
+        onRemove: (label) {
+          setState(() {
+            _labels.remove(label);
+          });
+        },
+      ),
+      for (final field in createFields) ...[
+        const SizedBox(height: 12),
+        _buildCreateIssueFieldInput(
+          key: ValueKey('create-field-${field.id}'),
+          controller: _customFieldControllers[field.id]!,
+          label: _createIssueFieldLabel(project, field, metadataLocale),
+          enabled: canEditFields,
+          collaboratorSuggestions: collaboratorSuggestions,
+          fieldDefinition: field,
+          minLines: field.type == 'markdown' ? 3 : 1,
+          maxLines: field.type == 'markdown' ? null : 1,
+          alignLabelWithHint: field.type == 'markdown',
+        ),
+      ],
+    ];
+  }
 
-        return Dialog(
-          alignment: isCompact ? Alignment.topCenter : Alignment.centerRight,
-          insetPadding: insetPadding,
-          child: SizedBox(
-            width: surfaceWidth,
-            height: availableHeight,
-            child: ListenableBuilder(
-              listenable: widget.viewModel,
-              builder: (context, _) {
-                final hasBlockedWriteAccess =
-                    widget.viewModel.hasBlockedWriteAccess;
-                final canEditFields =
-                    !hasBlockedWriteAccess && !widget.viewModel.isSaving;
-                final canSubmit =
-                    !hasBlockedWriteAccess && !widget.viewModel.isSaving;
-                final createContent = hasBlockedWriteAccess
-                    ? Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _SectionTitle(l10n.createIssue),
-                          const SizedBox(height: 12),
-                          AccessCallout(
-                            semanticLabel: l10n.createIssue,
-                            title: _repositoryAccessTitle(
-                              l10n,
-                              widget.viewModel,
-                            ),
-                            message: _repositoryAccessMessage(
-                              l10n,
-                              widget.viewModel,
-                            ),
-                            detailMessage: _repositoryAccessCapabilitySummary(
-                              l10n,
-                              widget.viewModel,
-                            ),
-                            primaryActionLabel: l10n.openSettings,
-                            onPrimaryAction: () {
-                              widget.onDismiss();
-                              widget.viewModel.selectSection(
-                                TrackerSection.settings,
-                              );
-                            },
-                          ),
-                        ],
-                      )
-                    : SingleChildScrollView(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _SectionTitle(l10n.createIssue),
-                            const SizedBox(height: 12),
-                            _DropdownCreateField(
-                              label: issueTypeLabel,
-                              value: _selectedIssueTypeId,
-                              enabled: canEditFields,
-                              items: [
-                                for (final option in issueTypeOptions)
-                                  DropdownMenuItem<String>(
-                                    value: option.id,
-                                    child: Text(
-                                      project?.issueTypeLabel(
-                                            option.id,
-                                            locale: metadataLocale,
-                                          ) ??
-                                          option.name,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                              ],
-                              onChanged: _applyIssueType,
-                            ),
-                            const SizedBox(height: 12),
-                            _buildWebCompatibleTextField(
-                              controller: _summaryController,
-                              label: summaryLabel,
-                              enabled: canEditFields,
-                              errorText:
-                                  _didAttemptSubmit &&
-                                      _summaryController.text.trim().isEmpty
-                                  ? l10n.summaryRequired
-                                  : null,
-                            ),
-                            const SizedBox(height: 12),
-                            _buildWebCompatibleTextField(
-                              controller: _descriptionController,
-                              label: l10n.description,
-                              enabled: canEditFields,
-                              minLines: 3,
-                              maxLines: null,
-                              alignLabelWithHint: true,
-                            ),
-                            const SizedBox(height: 12),
-                            _DropdownCreateField(
-                              label: priorityLabel,
-                              value: _selectedPriorityId,
-                              enabled: canEditFields,
-                              items: [
-                                for (final option in priorityOptions)
-                                  DropdownMenuItem<String>(
-                                    value: option.id,
-                                    child: Text(
-                                      project?.priorityLabel(
-                                            option.id,
-                                            locale: metadataLocale,
-                                          ) ??
-                                          option.name,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                              ],
-                              onChanged: (value) {
-                                if (value == null) {
-                                  return;
-                                }
-                                setState(() {
-                                  _selectedPriorityId = value;
-                                });
-                              },
-                            ),
-                            const SizedBox(height: 12),
-                            _ReadOnlyCreateField(
-                              label: l10n.initialStatus,
-                              value:
-                                  (defaultStatus == null
-                                      ? null
-                                      : project?.statusLabel(
-                                          defaultStatus.id,
-                                          locale: metadataLocale,
-                                        )) ??
-                                  l10n.toDo,
-                            ),
-                            if (!_isEpicType && !_isSubtaskType) ...[
-                              const SizedBox(height: 12),
-                              _DropdownCreateField(
-                                label: epicLabel,
-                                value: _selectedEpicKey,
-                                enabled: canEditFields,
-                                hintText: l10n.optional,
-                                items: [
-                                  for (final option in epicOptions)
-                                    DropdownMenuItem<String>(
-                                      value: option.key,
-                                      child: Text(
-                                        '${option.key} · ${option.summary}',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                ],
-                                onChanged: (value) {
-                                  setState(() {
-                                    _selectedEpicKey = value;
-                                  });
-                                },
-                              ),
-                            ],
-                            if (_isSubtaskType) ...[
-                              const SizedBox(height: 12),
-                              _DropdownCreateField(
-                                label: parentLabel,
-                                value: _selectedParentKey,
-                                enabled: canEditFields,
-                                hintText: parentOptions.isEmpty
-                                    ? l10n.noEligibleParents
-                                    : null,
-                                errorText:
-                                    _didAttemptSubmit &&
-                                        _selectedParentKey == null
-                                    ? l10n.subTaskParentRequired
-                                    : null,
-                                items: [
-                                  for (final option in parentOptions)
-                                    DropdownMenuItem<String>(
-                                      value: option.key,
-                                      child: Text(
-                                        '${option.key} · ${option.summary}',
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                ],
-                                onChanged: parentOptions.isEmpty
-                                    ? null
-                                    : (value) {
-                                        setState(() {
-                                          _selectedParentKey = value;
-                                        });
-                                      },
-                              ),
-                              const SizedBox(height: 12),
-                              _ReadOnlyCreateField(
-                                label: epicLabel,
-                                value: derivedEpic == null
-                                    ? l10n.derivedFromParent
-                                    : '${derivedEpic.key} · ${derivedEpic.summary}',
-                                helperText: l10n.epicDerivedFromParent,
-                              ),
-                            ],
-                            const SizedBox(height: 12),
-                            _buildAssigneeField(
-                              controller: _assigneeController,
-                              label: assigneeLabel,
-                              enabled: canEditFields,
-                              collaboratorSuggestions: collaboratorSuggestions,
-                            ),
-                            const SizedBox(height: 12),
-                            _LabelTokenField(
-                              label: labelsLabel,
-                              controller: _labelEntryController,
-                              labels: _labels,
-                              enabled: canEditFields,
-                              helperText: l10n.labelsTokenHelper,
-                              onChanged: (_) => _commitLabels(),
-                              onSubmitted: (_) =>
-                                  _commitLabels(commitRemainder: true),
-                              onRemove: (label) {
-                                setState(() {
-                                  _labels.remove(label);
-                                });
-                              },
-                            ),
-                            for (final field in createFields) ...[
-                              const SizedBox(height: 12),
-                              _buildCreateIssueFieldInput(
-                                key: ValueKey('create-field-${field.id}'),
-                                controller: _customFieldControllers[field.id]!,
-                                label: _createIssueFieldLabel(
-                                  project,
-                                  field,
-                                  metadataLocale,
-                                ),
-                                enabled: canEditFields,
-                                collaboratorSuggestions:
-                                    collaboratorSuggestions,
-                                fieldDefinition: field,
-                                minLines: field.type == 'markdown' ? 3 : 1,
-                                maxLines: field.type == 'markdown' ? null : 1,
-                                alignLabelWithHint: field.type == 'markdown',
-                              ),
-                            ],
-                          ],
-                        ),
-                      );
-                return SurfaceCard(
-                  semanticLabel: l10n.createIssue,
-                  explicitChildNodes: true,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(child: createContent),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          if (!hasBlockedWriteAccess)
-                            _IssueDetailActionButton(
-                              label: l10n.save,
-                              emphasized: true,
-                              onPressed: canSubmit ? _submitCreateIssue : null,
-                            ),
-                          _IssueDetailActionButton(
-                            label: l10n.cancel,
-                            onPressed: widget.viewModel.isSaving
-                                ? null
-                                : widget.onDismiss,
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
+  Widget _createIssueActions(
+    AppLocalizations l10n, {
+    required bool canSubmit,
+    required bool hasBlockedWriteAccess,
+  }) {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        if (!hasBlockedWriteAccess)
+          _IssueDetailActionButton(
+            label: l10n.save,
+            emphasized: true,
+            onPressed: canSubmit ? _submitCreateIssue : null,
           ),
-        );
-      },
+        _IssueDetailActionButton(
+          label: l10n.cancel,
+          onPressed: widget.viewModel.isSaving ? null : widget.onDismiss,
+        ),
+      ],
     );
   }
 }
@@ -687,44 +763,44 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
     return _issueByKey(_selectedParentKey)?.epicKey;
   }
 
+  bool _isOutsideEditedIssueSubtree(
+    TrackStateIssue issue,
+    String currentRoot,
+    String editedKey,
+  ) =>
+      issue.key != editedKey && !issue.storagePath.startsWith('$currentRoot/');
+
+  bool _isEligibleParentIssue(
+    TrackStateIssue issue,
+    String currentRoot,
+    String editedKey,
+  ) =>
+      !issue.isEpic &&
+      !issue.isArchived &&
+      _isOutsideEditedIssueSubtree(issue, currentRoot, editedKey);
+
   List<TrackStateIssue> _availableParentOptions() {
     final currentRoot = _issueRoot(widget.issue.storagePath);
     return [
       for (final issue in widget.viewModel.issues)
-        if (!issue.isEpic &&
-            !issue.isArchived &&
-            issue.key != widget.issue.key &&
-            !issue.storagePath.startsWith('$currentRoot/'))
+        if (_isEligibleParentIssue(issue, currentRoot, widget.issue.key))
           issue,
     ]..sort((left, right) => left.key.compareTo(right.key));
   }
 
   void _commitLabels({bool commitRemainder = false}) {
-    final currentValue = _labelEntryController.text;
-    if (currentValue.trim().isEmpty) {
-      return;
-    }
-    final fragments = currentValue.split(',');
-    final remainder = commitRemainder ? '' : fragments.removeLast().trim();
-    final newLabels = [
-      for (final fragment in fragments)
-        if (fragment.trim().isNotEmpty) fragment.trim(),
-      if (commitRemainder && remainder.isNotEmpty) remainder,
-    ];
-    if (newLabels.isEmpty && remainder == _labelEntryController.text) {
+    final plan = _labelCommitPlan(
+      _labelEntryController.text,
+      commitRemainder: commitRemainder,
+    );
+    if (plan == null) {
       return;
     }
     setState(() {
-      for (final label in newLabels) {
-        if (!_labels.contains(label)) {
-          _labels.add(label);
-        }
-      }
+      _applyCommittedLabels(_labels, plan.labels);
       _labelEntryController.value = TextEditingValue(
-        text: commitRemainder ? '' : remainder,
-        selection: TextSelection.collapsed(
-          offset: commitRemainder ? 0 : remainder.length,
-        ),
+        text: plan.remainderText,
+        selection: TextSelection.collapsed(offset: plan.remainderText.length),
       );
     });
   }
@@ -742,15 +818,14 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
     });
   }
 
-  Future<void> _editConfigSelections({
+  Future<Set<String>?> _selectConfigEntries({
     required String label,
     required List<TrackStateConfigEntry> options,
-    required List<String> values,
+    required Set<String> selectedIds,
     required String Function(TrackStateConfigEntry option) optionLabelBuilder,
-  }) async {
+  }) {
     final l10n = AppLocalizations.of(context)!;
-    final selectedIds = {for (final value in values) _canonicalConfigId(value)};
-    final updatedSelection = await showDialog<Set<String>>(
+    return showDialog<Set<String>>(
       context: context,
       builder: (context) {
         final draftSelection = {...selectedIds};
@@ -799,17 +874,41 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
         );
       },
     );
+  }
+
+  void _applyConfigSelection(
+    List<String> values,
+    List<TrackStateConfigEntry> options,
+    Set<String> selected,
+  ) {
+    values
+      ..clear()
+      ..addAll([
+        for (final option in options)
+          if (selected.contains(_canonicalConfigId(option.id))) option.id,
+      ]);
+  }
+
+  Future<void> _editConfigSelections({
+    required String label,
+    required List<TrackStateConfigEntry> options,
+    required List<String> values,
+    required String Function(TrackStateConfigEntry option) optionLabelBuilder,
+  }) async {
+    final selectedIds = {
+      for (final value in values) _canonicalConfigId(value),
+    };
+    final updatedSelection = await _selectConfigEntries(
+      label: label,
+      options: options,
+      selectedIds: selectedIds,
+      optionLabelBuilder: optionLabelBuilder,
+    );
     if (!mounted || updatedSelection == null) {
       return;
     }
     setState(() {
-      values
-        ..clear()
-        ..addAll([
-          for (final option in options)
-            if (updatedSelection.contains(_canonicalConfigId(option.id)))
-              option.id,
-        ]);
+      _applyConfigSelection(values, options, updatedSelection);
     });
   }
 
@@ -912,6 +1011,32 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
     });
   }
 
+  ({bool missingResolution, String? resolutionId}) _resolveSubmitResolution() {
+    final resolutionOptions =
+        widget.viewModel.project?.resolutionDefinitions ??
+        const <TrackStateConfigEntry>[];
+    final targetStatusIsDone =
+        _selectedTransitionStatusId != null &&
+        _canonicalConfigId(_selectedTransitionStatusId) == 'done';
+    final resolutionId = !targetStatusIsDone
+        ? null
+        : (_selectedResolutionId ??
+              (resolutionOptions.length == 1
+                  ? resolutionOptions.single.id
+                  : null));
+    return (
+      missingResolution: targetStatusIsDone && resolutionId == null,
+      resolutionId: resolutionId,
+    );
+  }
+
+  ({String? parentKey, String? epicKey}) _editRequestHierarchy() => (
+    parentKey: _isSubtaskType ? _selectedParentKey : null,
+    epicKey: _isEpicType
+        ? null
+        : (_isSubtaskType ? _derivedEpicKey() : _emptyToNull(_selectedEpicKey)),
+  );
+
   Future<void> _submit() async {
     setState(() {
       _didAttemptSubmit = true;
@@ -925,25 +1050,15 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
     if (_isSubtaskType && _selectedParentKey == null) {
       return;
     }
-    final project = widget.viewModel.project;
-    final resolutionOptions =
-        project?.resolutionDefinitions ?? const <TrackStateConfigEntry>[];
-    final targetStatusIsDone =
-        _selectedTransitionStatusId != null &&
-        _canonicalConfigId(_selectedTransitionStatusId) == 'done';
-    final resolutionId = !targetStatusIsDone
-        ? null
-        : (_selectedResolutionId ??
-              (resolutionOptions.length == 1
-                  ? resolutionOptions.single.id
-                  : null));
-    if (targetStatusIsDone && resolutionId == null) {
+    final resolution = _resolveSubmitResolution();
+    if (resolution.missingResolution) {
       return;
     }
     final confirmed = await _confirmHierarchyMove(l10n);
     if (!confirmed) {
       return;
     }
+    final hierarchy = _editRequestHierarchy();
     final success = await widget.viewModel.saveIssueEdits(
       widget.issue,
       IssueEditRequest(
@@ -954,14 +1069,10 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
         labels: _labels,
         components: _components,
         fixVersionIds: _fixVersions,
-        parentKey: _isSubtaskType ? _selectedParentKey : null,
-        epicKey: _isEpicType
-            ? null
-            : (_isSubtaskType
-                  ? _derivedEpicKey()
-                  : _emptyToNull(_selectedEpicKey)),
+        parentKey: hierarchy.parentKey,
+        epicKey: hierarchy.epicKey,
         transitionStatusId: _selectedTransitionStatusId,
-        resolutionId: resolutionId,
+        resolutionId: resolution.resolutionId,
       ),
     );
     if (!mounted || !success) {
@@ -973,6 +1084,108 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
+    return LayoutBuilder(
+      builder: (context, constraints) => _editDialogFrame(
+        constraints,
+        ListenableBuilder(
+          listenable: widget.viewModel,
+          builder: (context, _) => _editDialogContent(l10n),
+        ),
+      ),
+    );
+  }
+
+  Widget _editDialogFrame(BoxConstraints constraints, Widget child) {
+    final isCompact = constraints.maxWidth < 980;
+    final horizontalInset = isCompact ? 16.0 : 24.0;
+    final verticalInset = isCompact ? 16.0 : 24.0;
+    final availableWidth = math.max(
+      0.0,
+      constraints.maxWidth - (horizontalInset * 2),
+    );
+    final availableHeight = math.max(
+      0.0,
+      constraints.maxHeight - (verticalInset * 2),
+    );
+    final surfaceWidth = isCompact
+        ? availableWidth
+        : math.min(620.0, availableWidth);
+    return Dialog(
+      alignment: isCompact ? Alignment.topCenter : Alignment.centerRight,
+      insetPadding: EdgeInsets.symmetric(
+        horizontal: horizontalInset,
+        vertical: verticalInset,
+      ),
+      child: SizedBox(
+        width: surfaceWidth,
+        height: availableHeight,
+        child: child,
+      ),
+    );
+  }
+
+  Widget _editDialogContent(AppLocalizations l10n) {
+    final canEditFields =
+        !widget.viewModel.hasBlockedWriteAccess && !widget.viewModel.isSaving;
+    return SurfaceCard(
+      semanticLabel: widget.workflowOnly
+          ? l10n.transitionIssue
+          : l10n.editIssue,
+      explicitChildNodes: true,
+      child: FocusTraversalGroup(
+        policy: OrderedTraversalPolicy(),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ..._editNoticeFields(l10n),
+                    ..._editHeaderFields(l10n),
+                    ..._editStatusFields(l10n, canEditFields: canEditFields),
+                    ..._editResolutionFields(
+                      l10n,
+                      canEditFields: canEditFields,
+                    ),
+                    ..._editSummaryFields(l10n, canEditFields: canEditFields),
+                    ..._editCollaborationFields(
+                      l10n,
+                      canEditFields: canEditFields,
+                    ),
+                    ..._editEpicDropdownField(
+                      l10n,
+                      canEditFields: canEditFields,
+                    ),
+                    ..._editSubtaskFields(l10n, canEditFields: canEditFields),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            _editActions(l10n, canEditFields: canEditFields),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _editNoticeFields(AppLocalizations l10n) => [
+    if (widget.viewModel.message != null) ...[
+      MessageBanner(
+        message: widget.viewModel.message!,
+        onDismiss: widget.viewModel.dismissMessage,
+      ),
+      const SizedBox(height: 12),
+    ],
+    if (widget.viewModel.hasPendingWorkspaceSyncRefresh) ...[
+      _InlineInfoBanner(message: l10n.workspaceSyncPendingMessage),
+      const SizedBox(height: 12),
+    ],
+  ];
+
+  List<Widget> _editHeaderFields(AppLocalizations l10n) {
     final project = widget.viewModel.project;
     final metadataLocale = _projectMetadataLocale(context, project);
     final issueTypeLabel =
@@ -981,40 +1194,241 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
           locale: metadataLocale,
         ) ??
         widget.issue.issueType.label;
-    final summaryLabel = _projectFieldLabel(
-      project,
-      'summary',
-      fallback: 'Summary',
-      locale: metadataLocale,
-    );
-    final priorityLabel = _projectFieldLabel(
-      project,
-      'priority',
-      fallback: l10n.priority,
-      locale: metadataLocale,
-    );
-    final assigneeLabel = _projectFieldLabel(
-      project,
-      'assignee',
-      fallback: l10n.assignee,
-      locale: metadataLocale,
-    );
+    return [
+      _SectionTitle(
+        widget.workflowOnly ? l10n.transitionIssue : l10n.editIssue,
+      ),
+      const SizedBox(height: 6),
+      Text(
+        '${widget.issue.key} · $issueTypeLabel',
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+      const SizedBox(height: 12),
+      _ReadOnlyCreateField(
+        label: l10n.currentStatus,
+        value:
+            project?.statusLabel(
+              widget.issue.statusId,
+              locale: metadataLocale,
+            ) ??
+            widget.issue.status.label,
+      ),
+    ];
+  }
+
+  List<Widget> _editStatusFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    final resolutionOptions =
+        project?.resolutionDefinitions ?? const <TrackStateConfigEntry>[];
+    return [
+      const SizedBox(height: 12),
+      OrderedFocusAction(
+        order: 1,
+        child: _DropdownCreateField(
+          label: l10n.status,
+          value: _selectedTransitionStatusId,
+          enabled: canEditFields && !_loadingTransitions,
+          hintText: _transitionOptions.isEmpty
+              ? l10n.noTransitionsAvailable
+              : l10n.optional,
+          helperText: l10n.statusTransitionHelper,
+          items: [
+            for (final option in _transitionOptions)
+              DropdownMenuItem<String>(
+                value: option.id,
+                child: Text(
+                  project?.statusLabel(
+                    option.id,
+                    locale: metadataLocale,
+                  ) ??
+                      option.name,
+                ),
+              ),
+          ],
+          onChanged: (value) {
+            setState(() {
+              _selectedTransitionStatusId = value;
+              _selectedResolutionId =
+                  _canonicalConfigId(value) != 'done'
+                  ? null
+                  : (resolutionOptions.length == 1
+                        ? resolutionOptions.single.id
+                        : _selectedResolutionId);
+            });
+          },
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _editResolutionFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    final resolutionOptions =
+        project?.resolutionDefinitions ?? const <TrackStateConfigEntry>[];
+    final showResolution =
+        _selectedTransitionStatusId != null &&
+        _canonicalConfigId(_selectedTransitionStatusId) == 'done' &&
+        resolutionOptions.length > 1;
+    if (!showResolution) {
+      return const [];
+    }
+    return [
+      const SizedBox(height: 12),
+      OrderedFocusAction(
+        order: 2,
+        child: _DropdownCreateField(
+          label: _projectFieldLabel(
+            project,
+            'resolution',
+            fallback: l10n.resolution,
+            locale: metadataLocale,
+          ),
+          value: _selectedResolutionId,
+          enabled: canEditFields,
+          errorText:
+              _didAttemptSubmit && _selectedResolutionId == null
+                  ? l10n.resolutionRequired
+                  : null,
+          items: [
+            for (final option in resolutionOptions)
+              DropdownMenuItem<String>(
+                value: option.id,
+                child: Text(
+                  project?.resolutionLabel(
+                    option.id,
+                    locale: metadataLocale,
+                  ) ??
+                      option.name,
+                ),
+              ),
+          ],
+          onChanged: (value) {
+            setState(() {
+              _selectedResolutionId = value;
+            });
+          },
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _editSummaryFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    final priorityOptions =
+        project?.priorityDefinitions ?? const <TrackStateConfigEntry>[];
+    return [
+      const SizedBox(height: 20),
+      OrderedFocusAction(
+        order: 3,
+        child: SettingsTextField(
+          fieldKey: _summaryFieldKey,
+          label: _projectFieldLabel(
+            project,
+            'summary',
+            fallback: 'Summary',
+            locale: metadataLocale,
+          ),
+          controller: _summaryController,
+          focusNode: _summaryFocusNode,
+          enabled: canEditFields,
+          errorText:
+              _didAttemptSubmit && _summaryController.text.trim().isEmpty
+                  ? l10n.summaryRequired
+                  : null,
+          onChanged: (_) {
+            if (_didAttemptSubmit) {
+              setState(() {});
+            }
+          },
+        ),
+      ),
+      const SizedBox(height: 12),
+      OrderedFocusAction(
+        order: 4,
+        child: SettingsTextField(
+          label: l10n.description,
+          controller: _descriptionController,
+          enabled: canEditFields,
+          minLines: 4,
+          maxLines: null,
+          alignLabelWithHint: true,
+        ),
+      ),
+      const SizedBox(height: 12),
+      OrderedFocusAction(
+        order: 5,
+        child: _DropdownCreateField(
+          label: _projectFieldLabel(
+            project,
+            'priority',
+            fallback: l10n.priority,
+            locale: metadataLocale,
+          ),
+          value: _selectedPriorityId,
+          enabled: canEditFields,
+          items: [
+            for (final option in priorityOptions)
+              DropdownMenuItem<String>(
+                value: option.id,
+                child: Text(
+                  project?.priorityLabel(
+                    option.id,
+                    locale: metadataLocale,
+                  ) ??
+                      option.name,
+                ),
+              ),
+          ],
+          onChanged: (value) {
+            if (value == null) {
+              return;
+            }
+            setState(() {
+              _selectedPriorityId = value;
+            });
+          },
+        ),
+      ),
+      const SizedBox(height: 12),
+      OrderedFocusAction(
+        order: 6,
+        child: SettingsTextField(
+          label: _projectFieldLabel(
+            project,
+            'assignee',
+            fallback: l10n.assignee,
+            locale: metadataLocale,
+          ),
+          controller: _assigneeController,
+          enabled: canEditFields,
+          hintText: l10n.unassigned,
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _editCollaborationFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
     final labelsLabel = _projectFieldLabel(
       project,
       'labels',
       fallback: l10n.labels,
-      locale: metadataLocale,
-    );
-    final parentLabel = _projectFieldLabel(
-      project,
-      'parent',
-      fallback: l10n.parent,
-      locale: metadataLocale,
-    );
-    final epicLabel = _projectFieldLabel(
-      project,
-      'epic',
-      fallback: l10n.epic,
       locale: metadataLocale,
     );
     final componentsLabel = _projectFieldLabel(
@@ -1029,522 +1443,250 @@ class _IssueEditDialogState extends State<_IssueEditDialog> {
       fallback: l10n.fixVersions,
       locale: metadataLocale,
     );
-    final resolutionLabel = _projectFieldLabel(
-      project,
-      'resolution',
-      fallback: l10n.resolution,
-      locale: metadataLocale,
-    );
-    final parentOptions = _availableParentOptions();
-    final epicOptions = _epicOptions(widget.viewModel);
-    final priorityOptions =
-        project?.priorityDefinitions ?? const <TrackStateConfigEntry>[];
     final componentOptions =
         project?.componentDefinitions ?? const <TrackStateConfigEntry>[];
     final versionOptions =
         project?.versionDefinitions ?? const <TrackStateConfigEntry>[];
-    final resolutionOptions =
-        project?.resolutionDefinitions ?? const <TrackStateConfigEntry>[];
-    final derivedEpic = _issueByKey(_derivedEpicKey());
-    final showResolution =
-        _selectedTransitionStatusId != null &&
-        _canonicalConfigId(_selectedTransitionStatusId) == 'done' &&
-        resolutionOptions.length > 1;
     final nextAfterFixVersionsFocusNode = _isEpicType
         ? _saveFocusNode
         : _hierarchyFocusNode;
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isCompact = constraints.maxWidth < 980;
-        final horizontalInset = isCompact ? 16.0 : 24.0;
-        final verticalInset = isCompact ? 16.0 : 24.0;
-        final availableWidth = math.max(
-          0.0,
-          constraints.maxWidth - (horizontalInset * 2),
-        );
-        final availableHeight = math.max(
-          0.0,
-          constraints.maxHeight - (verticalInset * 2),
-        );
-        final surfaceWidth = isCompact
-            ? availableWidth
-            : math.min(620.0, availableWidth);
-
-        return Dialog(
-          alignment: isCompact ? Alignment.topCenter : Alignment.centerRight,
-          insetPadding: EdgeInsets.symmetric(
-            horizontal: horizontalInset,
-            vertical: verticalInset,
+    return [
+      const SizedBox(height: 12),
+      OrderedFocusAction(
+        order: 7,
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.tab): () =>
+                _componentsFocusNode.requestFocus(),
+          },
+          child: _LabelTokenField(
+            label: labelsLabel,
+            controller: _labelEntryController,
+            labels: _labels,
+            enabled: canEditFields,
+            helperText: l10n.labelsTokenHelper,
+            focusNode: _labelsFocusNode,
+            onChanged: (_) => _commitLabels(),
+            onSubmitted: (_) => _commitLabels(commitRemainder: true),
+            onRemove: (label) {
+              setState(() {
+                _labels.remove(label);
+              });
+            },
           ),
-          child: SizedBox(
-            width: surfaceWidth,
-            height: availableHeight,
-            child: ListenableBuilder(
-              listenable: widget.viewModel,
-              builder: (context, _) {
-                final canEditFields =
-                    !widget.viewModel.hasBlockedWriteAccess &&
-                    !widget.viewModel.isSaving;
-                return SurfaceCard(
-                  semanticLabel: widget.workflowOnly
-                      ? l10n.transitionIssue
-                      : l10n.editIssue,
-                  explicitChildNodes: true,
-                  child: FocusTraversalGroup(
-                    policy: OrderedTraversalPolicy(),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: SingleChildScrollView(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (widget.viewModel.message != null) ...[
-                                  MessageBanner(
-                                    message: widget.viewModel.message!,
-                                    onDismiss: widget.viewModel.dismissMessage,
-                                  ),
-                                  const SizedBox(height: 12),
-                                ],
-                                if (widget
-                                    .viewModel
-                                    .hasPendingWorkspaceSyncRefresh) ...[
-                                  _InlineInfoBanner(
-                                    message: l10n.workspaceSyncPendingMessage,
-                                  ),
-                                  const SizedBox(height: 12),
-                                ],
-                                _SectionTitle(
-                                  widget.workflowOnly
-                                      ? l10n.transitionIssue
-                                      : l10n.editIssue,
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  '${widget.issue.key} · $issueTypeLabel',
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                                const SizedBox(height: 12),
-                                _ReadOnlyCreateField(
-                                  label: l10n.currentStatus,
-                                  value:
-                                      project?.statusLabel(
-                                        widget.issue.statusId,
-                                        locale: metadataLocale,
-                                      ) ??
-                                      widget.issue.status.label,
-                                ),
-                                const SizedBox(height: 12),
-                                OrderedFocusAction(
-                                  order: 1,
-                                  child: _DropdownCreateField(
-                                    label: l10n.status,
-                                    value: _selectedTransitionStatusId,
-                                    enabled:
-                                        canEditFields && !_loadingTransitions,
-                                    hintText: _transitionOptions.isEmpty
-                                        ? l10n.noTransitionsAvailable
-                                        : l10n.optional,
-                                    helperText: l10n.statusTransitionHelper,
-                                    items: [
-                                      for (final option in _transitionOptions)
-                                        DropdownMenuItem<String>(
-                                          value: option.id,
-                                          child: Text(
-                                            project?.statusLabel(
-                                                  option.id,
-                                                  locale: metadataLocale,
-                                                ) ??
-                                                option.name,
-                                          ),
-                                        ),
-                                    ],
-                                    onChanged: (value) {
-                                      setState(() {
-                                        _selectedTransitionStatusId = value;
-                                        _selectedResolutionId =
-                                            _canonicalConfigId(value) != 'done'
-                                            ? null
-                                            : (resolutionOptions.length == 1
-                                                  ? resolutionOptions.single.id
-                                                  : _selectedResolutionId);
-                                      });
-                                    },
-                                  ),
-                                ),
-                                if (showResolution) ...[
-                                  const SizedBox(height: 12),
-                                  OrderedFocusAction(
-                                    order: 2,
-                                    child: _DropdownCreateField(
-                                      label: resolutionLabel,
-                                      value: _selectedResolutionId,
-                                      enabled: canEditFields,
-                                      errorText:
-                                          _didAttemptSubmit &&
-                                              _selectedResolutionId == null
-                                          ? l10n.resolutionRequired
-                                          : null,
-                                      items: [
-                                        for (final option in resolutionOptions)
-                                          DropdownMenuItem<String>(
-                                            value: option.id,
-                                            child: Text(
-                                              project?.resolutionLabel(
-                                                    option.id,
-                                                    locale: metadataLocale,
-                                                  ) ??
-                                                  option.name,
-                                            ),
-                                          ),
-                                      ],
-                                      onChanged: (value) {
-                                        setState(() {
-                                          _selectedResolutionId = value;
-                                        });
-                                      },
-                                    ),
-                                  ),
-                                ],
-                                const SizedBox(height: 20),
-                                OrderedFocusAction(
-                                  order: 3,
-                                  child: SettingsTextField(
-                                    fieldKey: _summaryFieldKey,
-                                    label: summaryLabel,
-                                    controller: _summaryController,
-                                    focusNode: _summaryFocusNode,
-                                    enabled: canEditFields,
-                                    errorText:
-                                        _didAttemptSubmit &&
-                                            _summaryController.text
-                                                .trim()
-                                                .isEmpty
-                                        ? l10n.summaryRequired
-                                        : null,
-                                    onChanged: (_) {
-                                      if (_didAttemptSubmit) {
-                                        setState(() {});
-                                      }
-                                    },
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                OrderedFocusAction(
-                                  order: 4,
-                                  child: SettingsTextField(
-                                    label: l10n.description,
-                                    controller: _descriptionController,
-                                    enabled: canEditFields,
-                                    minLines: 4,
-                                    maxLines: null,
-                                    alignLabelWithHint: true,
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                OrderedFocusAction(
-                                  order: 5,
-                                  child: _DropdownCreateField(
-                                    label: priorityLabel,
-                                    value: _selectedPriorityId,
-                                    enabled: canEditFields,
-                                    items: [
-                                      for (final option in priorityOptions)
-                                        DropdownMenuItem<String>(
-                                          value: option.id,
-                                          child: Text(
-                                            project?.priorityLabel(
-                                                  option.id,
-                                                  locale: metadataLocale,
-                                                ) ??
-                                                option.name,
-                                          ),
-                                        ),
-                                    ],
-                                    onChanged: (value) {
-                                      if (value == null) {
-                                        return;
-                                      }
-                                      setState(() {
-                                        _selectedPriorityId = value;
-                                      });
-                                    },
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                OrderedFocusAction(
-                                  order: 6,
-                                  child: SettingsTextField(
-                                    label: assigneeLabel,
-                                    controller: _assigneeController,
-                                    enabled: canEditFields,
-                                    hintText: l10n.unassigned,
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                OrderedFocusAction(
-                                  order: 7,
-                                  child: CallbackShortcuts(
-                                    bindings: <ShortcutActivator, VoidCallback>{
-                                      const SingleActivator(
-                                        LogicalKeyboardKey.tab,
-                                      ): () =>
-                                          _componentsFocusNode.requestFocus(),
-                                    },
-                                    child: _LabelTokenField(
-                                      label: labelsLabel,
-                                      controller: _labelEntryController,
-                                      labels: _labels,
-                                      enabled: canEditFields,
-                                      helperText: l10n.labelsTokenHelper,
-                                      focusNode: _labelsFocusNode,
-                                      onChanged: (_) => _commitLabels(),
-                                      onSubmitted: (_) =>
-                                          _commitLabels(commitRemainder: true),
-                                      onRemove: (label) {
-                                        setState(() {
-                                          _labels.remove(label);
-                                        });
-                                      },
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 16),
-                                OrderedFocusAction(
-                                  order: 8,
-                                  child: CallbackShortcuts(
-                                    bindings: <ShortcutActivator, VoidCallback>{
-                                      const SingleActivator(
-                                        LogicalKeyboardKey.tab,
-                                      ): () =>
-                                          _fixVersionsFocusNode.requestFocus(),
-                                      const SingleActivator(
-                                        LogicalKeyboardKey.tab,
-                                        shift: true,
-                                      ): () =>
-                                          _labelsFocusNode.requestFocus(),
-                                    },
-                                    child: _SelectableChipField(
-                                      label: componentsLabel,
-                                      options: componentOptions,
-                                      selectedValues: _components,
-                                      enabled: canEditFields,
-                                      focusNode: _componentsFocusNode,
-                                      onEditRequested: () =>
-                                          _editConfigSelections(
-                                            label: componentsLabel,
-                                            options: componentOptions,
-                                            values: _components,
-                                            optionLabelBuilder: (option) =>
-                                                project?.componentLabel(
-                                                  option.id,
-                                                  locale: metadataLocale,
-                                                ) ??
-                                                option.name,
-                                          ),
-                                      optionLabelBuilder: (option) =>
-                                          project?.componentLabel(
-                                            option.id,
-                                            locale: metadataLocale,
-                                          ) ??
-                                          option.name,
-                                      onToggle: (value) =>
-                                          _toggleConfigSelection(
-                                            _components,
-                                            value,
-                                          ),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 16),
-                                OrderedFocusAction(
-                                  order: 9,
-                                  child: CallbackShortcuts(
-                                    bindings: <ShortcutActivator, VoidCallback>{
-                                      const SingleActivator(
-                                        LogicalKeyboardKey.tab,
-                                      ): () => nextAfterFixVersionsFocusNode
-                                          .requestFocus(),
-                                      const SingleActivator(
-                                        LogicalKeyboardKey.tab,
-                                        shift: true,
-                                      ): () =>
-                                          _componentsFocusNode.requestFocus(),
-                                    },
-                                    child: _SelectableChipField(
-                                      label: fixVersionsLabel,
-                                      options: versionOptions,
-                                      selectedValues: _fixVersions,
-                                      enabled: canEditFields,
-                                      focusNode: _fixVersionsFocusNode,
-                                      onEditRequested: () =>
-                                          _editConfigSelections(
-                                            label: fixVersionsLabel,
-                                            options: versionOptions,
-                                            values: _fixVersions,
-                                            optionLabelBuilder: (option) =>
-                                                project?.versionLabel(
-                                                  option.id,
-                                                  locale: metadataLocale,
-                                                ) ??
-                                                option.name,
-                                          ),
-                                      optionLabelBuilder: (option) =>
-                                          project?.versionLabel(
-                                            option.id,
-                                            locale: metadataLocale,
-                                          ) ??
-                                          option.name,
-                                      onToggle: (value) =>
-                                          _toggleConfigSelection(
-                                            _fixVersions,
-                                            value,
-                                          ),
-                                    ),
-                                  ),
-                                ),
-                                if (!_isEpicType && !_isSubtaskType) ...[
-                                  const SizedBox(height: 16),
-                                  OrderedFocusAction(
-                                    order: 10,
-                                    child: CallbackShortcuts(
-                                      bindings:
-                                          <ShortcutActivator, VoidCallback>{
-                                            const SingleActivator(
-                                              LogicalKeyboardKey.tab,
-                                            ): () =>
-                                                _saveFocusNode.requestFocus(),
-                                            const SingleActivator(
-                                              LogicalKeyboardKey.tab,
-                                              shift: true,
-                                            ): () => _fixVersionsFocusNode
-                                                .requestFocus(),
-                                          },
-                                      child: _DropdownCreateField(
-                                        label: epicLabel,
-                                        value: _selectedEpicKey ?? '',
-                                        enabled: canEditFields,
-                                        focusNode: _hierarchyFocusNode,
-                                        items: [
-                                          DropdownMenuItem<String>(
-                                            value: '',
-                                            child: Text(l10n.noEpic),
-                                          ),
-                                          for (final option in epicOptions)
-                                            DropdownMenuItem<String>(
-                                              value: option.key,
-                                              child: Text(
-                                                '${option.key} · ${option.summary}',
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                            ),
-                                        ],
-                                        onChanged: (value) {
-                                          setState(() {
-                                            _selectedEpicKey = _emptyToNull(
-                                              value,
-                                            );
-                                          });
-                                        },
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                                if (_isSubtaskType) ...[
-                                  const SizedBox(height: 16),
-                                  OrderedFocusAction(
-                                    order: 10,
-                                    child: CallbackShortcuts(
-                                      bindings:
-                                          <ShortcutActivator, VoidCallback>{
-                                            const SingleActivator(
-                                              LogicalKeyboardKey.tab,
-                                            ): () =>
-                                                _saveFocusNode.requestFocus(),
-                                            const SingleActivator(
-                                              LogicalKeyboardKey.tab,
-                                              shift: true,
-                                            ): () => _fixVersionsFocusNode
-                                                .requestFocus(),
-                                          },
-                                      child: _DropdownCreateField(
-                                        label: parentLabel,
-                                        value: _selectedParentKey,
-                                        enabled: canEditFields,
-                                        focusNode: _hierarchyFocusNode,
-                                        hintText: parentOptions.isEmpty
-                                            ? l10n.noEligibleParents
-                                            : null,
-                                        errorText:
-                                            _didAttemptSubmit &&
-                                                _selectedParentKey == null
-                                            ? l10n.subTaskParentRequired
-                                            : null,
-                                        items: [
-                                          for (final option in parentOptions)
-                                            DropdownMenuItem<String>(
-                                              value: option.key,
-                                              child: Text(
-                                                '${option.key} · ${option.summary}',
-                                                overflow: TextOverflow.ellipsis,
-                                              ),
-                                            ),
-                                        ],
-                                        onChanged: parentOptions.isEmpty
-                                            ? null
-                                            : (value) {
-                                                setState(() {
-                                                  _selectedParentKey = value;
-                                                });
-                                              },
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 12),
-                                  _ReadOnlyCreateField(
-                                    label: epicLabel,
-                                    value: derivedEpic == null
-                                        ? l10n.derivedFromParent
-                                        : '${derivedEpic.key} · ${derivedEpic.summary}',
-                                    helperText: l10n.epicDerivedFromParent,
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            _IssueDetailActionButton(
-                              label: l10n.save,
-                              emphasized: true,
-                              sortOrder: 20,
-                              focusNode: _saveFocusNode,
-                              onPressed: canEditFields ? _submit : null,
-                            ),
-                            _IssueDetailActionButton(
-                              label: l10n.cancel,
-                              sortOrder: 21,
-                              onPressed: widget.viewModel.isSaving
-                                  ? null
-                                  : () => Navigator.of(context).pop(),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              },
+        ),
+      ),
+      const SizedBox(height: 16),
+      OrderedFocusAction(
+        order: 8,
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.tab): () =>
+                _fixVersionsFocusNode.requestFocus(),
+            const SingleActivator(LogicalKeyboardKey.tab, shift: true): () =>
+                _labelsFocusNode.requestFocus(),
+          },
+          child: _SelectableChipField(
+            label: componentsLabel,
+            options: componentOptions,
+            selectedValues: _components,
+            enabled: canEditFields,
+            focusNode: _componentsFocusNode,
+            onEditRequested: () => _editConfigSelections(
+              label: componentsLabel,
+              options: componentOptions,
+              values: _components,
+              optionLabelBuilder: (option) =>
+                  project?.componentLabel(option.id, locale: metadataLocale) ??
+                  option.name,
             ),
+            optionLabelBuilder: (option) =>
+                project?.componentLabel(option.id, locale: metadataLocale) ??
+                option.name,
+            onToggle: (value) => _toggleConfigSelection(_components, value),
           ),
-        );
-      },
+        ),
+      ),
+      const SizedBox(height: 16),
+      OrderedFocusAction(
+        order: 9,
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.tab): () =>
+                nextAfterFixVersionsFocusNode.requestFocus(),
+            const SingleActivator(LogicalKeyboardKey.tab, shift: true): () =>
+                _componentsFocusNode.requestFocus(),
+          },
+          child: _SelectableChipField(
+            label: fixVersionsLabel,
+            options: versionOptions,
+            selectedValues: _fixVersions,
+            enabled: canEditFields,
+            focusNode: _fixVersionsFocusNode,
+            onEditRequested: () => _editConfigSelections(
+              label: fixVersionsLabel,
+              options: versionOptions,
+              values: _fixVersions,
+              optionLabelBuilder: (option) =>
+                  project?.versionLabel(option.id, locale: metadataLocale) ??
+                  option.name,
+            ),
+            optionLabelBuilder: (option) =>
+                project?.versionLabel(option.id, locale: metadataLocale) ??
+                option.name,
+            onToggle: (value) => _toggleConfigSelection(_fixVersions, value),
+          ),
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _editEpicDropdownField(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    if (_isEpicType || _isSubtaskType) {
+      return const [];
+    }
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    return [
+      const SizedBox(height: 16),
+      OrderedFocusAction(
+        order: 10,
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.tab): () =>
+                _saveFocusNode.requestFocus(),
+            const SingleActivator(LogicalKeyboardKey.tab, shift: true): () =>
+                _fixVersionsFocusNode.requestFocus(),
+          },
+          child: _DropdownCreateField(
+            label: _projectFieldLabel(
+              project,
+              'epic',
+              fallback: l10n.epic,
+              locale: metadataLocale,
+            ),
+            value: _selectedEpicKey ?? '',
+            enabled: canEditFields,
+            focusNode: _hierarchyFocusNode,
+            items: [
+              DropdownMenuItem<String>(value: '', child: Text(l10n.noEpic)),
+              ..._issueKeyMenuItems(_epicOptions(widget.viewModel)),
+            ],
+            onChanged: (value) {
+              setState(() {
+                _selectedEpicKey = _emptyToNull(value);
+              });
+            },
+          ),
+        ),
+      ),
+    ];
+  }
+
+  String? _parentRequiredErrorText(AppLocalizations l10n) =>
+      _didAttemptSubmit && _selectedParentKey == null
+          ? l10n.subTaskParentRequired
+          : null;
+
+  ValueChanged<String?>? _parentOptionChanged(
+    List<TrackStateIssue> parentOptions,
+  ) {
+    if (parentOptions.isEmpty) {
+      return null;
+    }
+    return (value) {
+      setState(() {
+        _selectedParentKey = value;
+      });
+    };
+  }
+
+  String _derivedEpicDisplayValue(
+    TrackStateIssue? derivedEpic,
+    AppLocalizations l10n,
+  ) => derivedEpic == null
+      ? l10n.derivedFromParent
+      : '${derivedEpic.key} · ${derivedEpic.summary}';
+
+  List<Widget> _editSubtaskFields(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    if (!_isSubtaskType) {
+      return const [];
+    }
+    final project = widget.viewModel.project;
+    final metadataLocale = _projectMetadataLocale(context, project);
+    final parentOptions = _availableParentOptions();
+    final derivedEpic = _issueByKey(_derivedEpicKey());
+    return [
+      const SizedBox(height: 16),
+      OrderedFocusAction(
+        order: 10,
+        child: CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.tab): () =>
+                _saveFocusNode.requestFocus(),
+            const SingleActivator(LogicalKeyboardKey.tab, shift: true): () =>
+                _fixVersionsFocusNode.requestFocus(),
+          },
+          child: _DropdownCreateField(
+            label: _projectFieldLabel(
+              project,
+              'parent',
+              fallback: l10n.parent,
+              locale: metadataLocale,
+            ),
+            value: _selectedParentKey,
+            enabled: canEditFields,
+            focusNode: _hierarchyFocusNode,
+            hintText: parentOptions.isEmpty ? l10n.noEligibleParents : null,
+            errorText: _parentRequiredErrorText(l10n),
+            items: _issueKeyMenuItems(parentOptions),
+            onChanged: _parentOptionChanged(parentOptions),
+          ),
+        ),
+      ),
+      const SizedBox(height: 12),
+      _ReadOnlyCreateField(
+        label: _projectFieldLabel(
+          project,
+          'epic',
+          fallback: l10n.epic,
+          locale: metadataLocale,
+        ),
+        value: _derivedEpicDisplayValue(derivedEpic, l10n),
+        helperText: l10n.epicDerivedFromParent,
+      ),
+    ];
+  }
+
+  Widget _editActions(
+    AppLocalizations l10n, {
+    required bool canEditFields,
+  }) {
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        _IssueDetailActionButton(
+          label: l10n.save,
+          emphasized: true,
+          sortOrder: 20,
+          focusNode: _saveFocusNode,
+          onPressed: canEditFields ? _submit : null,
+        ),
+        _IssueDetailActionButton(
+          label: l10n.cancel,
+          sortOrder: 21,
+          onPressed: widget.viewModel.isSaving
+              ? null
+              : () => Navigator.of(context).pop(),
+        ),
+      ],
     );
   }
 }
@@ -2269,106 +2411,20 @@ class _AttachmentsTab extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (accessMessage.isNotEmpty) ...[
-            AccessCallout(
-              semanticLabel: l10n.attachments,
-              title: accessTitle,
-              message: accessMessage,
-              primaryActionLabel: showSettingsAction ? l10n.openSettings : null,
-              onPrimaryAction: showSettingsAction
-                  ? () => viewModel.openProjectSettings(
-                      tab: ProjectSettingsTab.attachments,
-                    )
-                  : null,
+            _attachmentsAccessCallout(
+              l10n,
+              accessTitle: accessTitle,
+              accessMessage: accessMessage,
+              showSettingsAction: showSettingsAction,
             ),
             const SizedBox(height: 12),
           ],
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: colors.surfaceAlt,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: colors.border),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  l10n.attachments,
-                  style: Theme.of(context).textTheme.labelLarge,
-                ),
-                const SizedBox(height: 8),
-                if (selectedAttachment == null)
-                  Text(
-                    l10n.noAttachmentSelected,
-                    style: Theme.of(
-                      context,
-                    ).textTheme.bodySmall?.copyWith(color: colors.muted),
-                  )
-                else
-                  Semantics(
-                    container: true,
-                    label: l10n.selectedAttachmentSummary(
-                      selectedAttachment!.name,
-                      _formatAttachmentFileSize(selectedAttachment!.sizeBytes),
-                    ),
-                    child: ExcludeSemantics(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            selectedAttachment!.name,
-                            style: Theme.of(context).textTheme.labelLarge,
-                          ),
-                          Text(
-                            _formatAttachmentFileSize(
-                              selectedAttachment!.sizeBytes,
-                            ),
-                            style: Theme.of(context).textTheme.bodySmall
-                                ?.copyWith(color: colors.muted),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                if ((uploadNotice ?? '').isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  AccessCallout(
-                    semanticLabel: l10n.attachments,
-                    title: l10n.attachments,
-                    message: uploadNotice!,
-                  ),
-                ],
-                if (!attachmentDownloadOnly) ...[
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      _IssueDetailActionButton(
-                        label: l10n.chooseAttachment,
-                        sortOrder: 1,
-                        onPressed: canChooseAttachment
-                            ? onChooseAttachment
-                            : null,
-                      ),
-                      _IssueDetailActionButton(
-                        label: l10n.uploadAttachment,
-                        emphasized: true,
-                        sortOrder: 2,
-                        onPressed: canUploadAttachment ? onUpload : null,
-                      ),
-                      if (selectedAttachment != null)
-                        _IssueDetailActionButton(
-                          label: l10n.clearSelectedAttachment,
-                          sortOrder: 3,
-                          onPressed: isSaving ? null : onClearSelection,
-                        ),
-                    ],
-                  ),
-                ],
-              ],
-            ),
+          _attachmentPickerCard(
+            context,
+            l10n,
+            attachmentDownloadOnly: attachmentDownloadOnly,
+            canChooseAttachment: canChooseAttachment,
+            canUploadAttachment: canUploadAttachment,
           ),
           const SizedBox(height: 16),
           if (errorText != null)
@@ -2394,6 +2450,128 @@ class _AttachmentsTab extends StatelessWidget {
             for (final attachment in issue.attachments)
               _AttachmentRow(attachment: attachment, onDownload: onDownload),
         ],
+      ),
+    );
+  }
+
+  AccessCallout _attachmentsAccessCallout(
+    AppLocalizations l10n, {
+    required String accessTitle,
+    required String accessMessage,
+    required bool showSettingsAction,
+  }) {
+    return AccessCallout(
+      semanticLabel: l10n.attachments,
+      title: accessTitle,
+      message: accessMessage,
+      primaryActionLabel: showSettingsAction ? l10n.openSettings : null,
+      onPrimaryAction: showSettingsAction
+          ? () => viewModel.openProjectSettings(
+              tab: ProjectSettingsTab.attachments,
+            )
+          : null,
+    );
+  }
+
+  Widget _attachmentPickerCard(
+    BuildContext context,
+    AppLocalizations l10n, {
+    required bool attachmentDownloadOnly,
+    required bool canChooseAttachment,
+    required bool canUploadAttachment,
+  }) {
+    final colors = context.ts;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: colors.surfaceAlt,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            l10n.attachments,
+            style: Theme.of(context).textTheme.labelLarge,
+          ),
+          const SizedBox(height: 8),
+          if (selectedAttachment == null)
+            Text(
+              l10n.noAttachmentSelected,
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: colors.muted),
+            )
+          else
+            _selectedAttachmentSummary(context, l10n),
+          if ((uploadNotice ?? '').isNotEmpty) ...[
+            const SizedBox(height: 12),
+            AccessCallout(
+              semanticLabel: l10n.attachments,
+              title: l10n.attachments,
+              message: uploadNotice!,
+            ),
+          ],
+          if (!attachmentDownloadOnly) ...[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _IssueDetailActionButton(
+                  label: l10n.chooseAttachment,
+                  sortOrder: 1,
+                  onPressed: canChooseAttachment ? onChooseAttachment : null,
+                ),
+                _IssueDetailActionButton(
+                  label: l10n.uploadAttachment,
+                  emphasized: true,
+                  sortOrder: 2,
+                  onPressed: canUploadAttachment ? onUpload : null,
+                ),
+                if (selectedAttachment != null)
+                  _IssueDetailActionButton(
+                    label: l10n.clearSelectedAttachment,
+                    sortOrder: 3,
+                    onPressed: isSaving ? null : onClearSelection,
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _selectedAttachmentSummary(
+    BuildContext context,
+    AppLocalizations l10n,
+  ) {
+    final colors = context.ts;
+    return Semantics(
+      container: true,
+      label: l10n.selectedAttachmentSummary(
+        selectedAttachment!.name,
+        _formatAttachmentFileSize(selectedAttachment!.sizeBytes),
+      ),
+      child: ExcludeSemantics(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              selectedAttachment!.name,
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+            Text(
+              _formatAttachmentFileSize(selectedAttachment!.sizeBytes),
+              style: Theme.of(
+                context,
+              ).textTheme.bodySmall?.copyWith(color: colors.muted),
+            ),
+          ],
+        ),
       ),
     );
   }

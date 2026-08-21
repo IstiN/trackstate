@@ -1,0 +1,7 @@
+# crap4dart configuration.
+# See https://github.com/IstiN/crap4dart for details.
+crap:
+  enabled: true
+  threshold: 12.0
+coverage:
+  lcov_path: coverage/lcov.info
